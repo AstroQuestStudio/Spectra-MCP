@@ -56,7 +56,7 @@ Ajoute manuellement l'entrée suivante à ta configuration MCP (`~/.claude.json`
 }
 ```
 
-Une fois ajouté, `/mcp` dans Claude Code doit lister `spectra` avec ses 21 tools disponibles.
+Une fois ajouté, `/mcp` dans Claude Code doit lister `spectra` avec ses 33 tools disponibles.
 
 ## Nettoyage d'urgence
 

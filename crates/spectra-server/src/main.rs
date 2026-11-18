@@ -26,6 +26,12 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("spectra-server démarrage (stdio)");
 
+    // Auto-guérison des Chrome orphelins laissés par un hard-kill du dernier
+    // serveur attaché à un profil (voir launcher::sweep_orphaned_chromes) —
+    // avant toute autre chose, pour ne jamais laisser une session future
+    // attacher par erreur un Chrome déjà orphelin plutôt que d'en spawn un propre.
+    spectra_cdp::launcher::sweep_orphaned_chromes();
+
     let service = SpectraTools::new().serve(stdio()).await?;
     service.waiting().await?;
 

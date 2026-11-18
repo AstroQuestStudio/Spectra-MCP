@@ -26,6 +26,9 @@ pub struct RequestRecord {
     pub request_headers: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_headers: Option<serde_json::Value>,
+    /// Ordre d'arrivée (jamais réutilisé) : sert de repère « depuis tout à l'heure ».
+    #[serde(skip)]
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +48,7 @@ pub struct NetworkBuffer {
     records: HashMap<String, RequestRecord>,
     order: Vec<String>,
     max_entries: usize,
+    next_seq: u64,
 }
 
 pub type SharedNetworkBuffer = Arc<AsyncMutex<NetworkBuffer>>;
@@ -55,7 +59,7 @@ pub fn new_shared() -> SharedNetworkBuffer {
 
 impl NetworkBuffer {
     pub fn with_capacity(max_entries: usize) -> Self {
-        Self { records: HashMap::new(), order: Vec::new(), max_entries }
+        Self { records: HashMap::new(), order: Vec::new(), max_entries, next_seq: 0 }
     }
 
     pub fn record_request(
@@ -67,6 +71,8 @@ impl NetworkBuffer {
         request_headers: serde_json::Value,
     ) {
         let domain = extract_domain(&url);
+        self.next_seq += 1;
+        let seq = self.next_seq;
         if self.order.len() >= self.max_entries.max(1) && !self.records.contains_key(&request_id) {
             let oldest = self.order.remove(0);
             self.records.remove(&oldest);
@@ -84,6 +90,7 @@ impl NetworkBuffer {
                 long_lived,
                 request_headers: Some(request_headers),
                 response_headers: None,
+                seq,
             },
         );
         self.order.push(request_id);
@@ -117,6 +124,24 @@ impl NetworkBuffer {
         if let Some(r) = self.records.get_mut(request_id) {
             r.failed_reason = Some(reason);
         }
+    }
+
+    /// Repère : les erreurs « depuis ce repère » sont celles survenues après.
+    pub fn mark(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Requêtes en erreur (HTTP ≥ 400 ou échec réseau) arrivées après `mark`, hors
+    /// annulations normales (navigation) et connexions longue durée.
+    pub fn errors_since(&self, mark: u64) -> Vec<(Option<u16>, String, String)> {
+        let mut v: Vec<&RequestRecord> = self
+            .records
+            .values()
+            .filter(|r| r.seq > mark && !r.long_lived)
+            .filter(|r| r.status.map_or(false, |s| s >= 400) || r.failed_reason.as_deref().map_or(false, |f| !f.contains("ERR_ABORTED")))
+            .collect();
+        v.sort_by_key(|r| r.seq);
+        v.into_iter().map(|r| (r.status, r.method.clone(), r.url.clone())).collect()
     }
 
     pub fn get(&self, request_id: &str) -> Option<&RequestRecord> {

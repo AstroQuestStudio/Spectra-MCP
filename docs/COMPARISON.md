@@ -1,9 +1,3 @@
-> **English summary.** This document is a measured, end-to-end comparison of Spectra against Playwright MCP, written in French.
-> Method: every figure was measured in the same session, on the same Windows 11 machine, against the same real application (a React/Vite SPA served on `localhost:8080`), over the real MCP stdio protocol; no synthetic benchmarks.
-> Key results (Playwright MCP vs Spectra V26): snapshot of the reference page 334 lines / 8,666 bytes vs 114 lines / 3,513 bytes; server process RAM ~130 MB vs ~27 MB; Chrome headless RAM ~1.5 GB vs ~1.18 GB (-4.3%).
-> Snapshot verbosity levels: `compact` -20.7%, `refs_only` -33.1%. Cold snapshot 79 ms vs ~32 ms; `navigate` 2,960 ms vs ~3.4 s (Spectra is slower there).
-> The rest of the document (French) also records abandoned attempts and bugs found while testing.
-
 # Spectra vs Playwright MCP — comparatif chiffré
 
 Tous les chiffres ci-dessous ont été mesurés durant la même session, sur la même machine (Windows 11, Node 22.18, Rust 1.95 MSVC), contre la **même application réelle** : AstroQuest, une SPA React/Vite en mode développement, servie sur `localhost:8080`. Aucun benchmark synthétique — ce sont des mesures de bout en bout via le protocole MCP réel (stdio JSON-RPC), pas des micro-benchmarks internes.
@@ -14,7 +8,7 @@ Le tableau ci-dessous compare Playwright MCP à Spectra à ses deux extrémités
 
 | Dimension | Playwright MCP | V1 | V26 (actuel) |
 |---|---|---|---|
-| **Nombre de tools MCP** | ~25 (large surface, beaucoup redondants) | 17 | 21 |
+| **Nombre de tools MCP** | ~25 (large surface, beaucoup redondants) | 17 | 23 (V28) |
 | **`launch`** | 103 ms | 1 128 ms | **~0 ms*** (pool pré-chauffé) |
 | **`navigate` (montage complet)** | 2 960 ms (`networkidle` strict, fragile) | 4 675 ms | ~3,4 s (détection DOM-settled adaptative) |
 | **Snapshot à froid** | 79 ms | 52–96 ms | ~32 ms |
@@ -590,3 +584,125 @@ En testant ce tool en profondeur (jamais fait avant cette session), une lacune s
 **Faux positif rencontré puis écarté pendant cette vérification** : un premier `browser_navigate` a échoué avec `Request timed out` juste après un `browser_launch` frais, pendant une fenêtre où la machine venait de terminer une compilation release et faisait tourner plusieurs Chrome de test accumulés (16 process orphelins retrouvés au nettoyage, jamais capturés par les kills précédents qui ne ciblaient que le PID direct sans les enfants déjà détachés). Reproduit à l'identique sur le binaire **debug** (donc pas lié à ce build) puis re-testé sur le binaire release une fois la machine calme et le nettoyage fait : `browser_navigate` réussit alors de façon fiable et rapide (~5-6s à froid, ~3s ensuite). Conclusion : contention machine transitoire, pas une régression de code — mais leçon retenue sur la discipline de nettoyage (voir note ci-dessous).
 
 **Note opérationnelle retenue** : `taskkill /T /F /PID <pid>` sur le process Chrome parent ne suffit pas toujours à emporter tous les sous-process si certains se sont déjà détachés du parent (erreurs "processus introuvable" observées sur des PID enfants pourtant bien vivants juste avant). Le filtre par `CommandLine` (`*Spectra\profiles*` + `*--remote-debugging-port*`) reste la bonne méthode — l'accumulation venait de nettoyages répétés au fil de la session sans repasser régulièrement ce filtre large, pas d'un défaut du filtre lui-même.
+
+## V27 — correctif critique : crash multi-session en cascade
+
+### Le bug : une session qui meurt tuait Chrome pour toutes les autres sessions attachées
+
+Symptôme observé en usage réel (pas en test isolé) : plusieurs sessions Claude Code en parallèle sur le même projet partagent le même Chrome par construction (`derive_port` dérive le port CDP du seul chemin de projet, documenté depuis la V1). Jusqu'ici, seule la session qui avait *spawné* Chrome le "possédait" au sens `chromiumoxide` — et **quelle que soit la raison** de la fin de cette session (fermeture propre, crash, redémarrage), `chromiumoxide` détruisait son `Child` avec `kill_on_drop=true` (confirmé en lisant `chromiumoxide::async_process::Command::new`, jamais documenté dans ce fichier jusqu'ici) : le process Chrome mourait avec elle, et **toutes les autres sessions attachées perdaient instantanément leur navigateur**, sans aucun signal de leur propre fait — exactement le "MCP server spectra disconnected" simultané rapporté deux fois dans la nuit qui a précédé ce correctif.
+
+**Le vrai fix, pas un simple compteur de références** : un compteur de sessions actives seul n'aurait rien changé — `chromiumoxide` tue le process **dans le `Drop` de son propre `Child`**, indépendamment de toute logique applicative côté Spectra. Il fallait empêcher CE `Child`-là d'exister durablement dans un process Rust individuel :
+
+1. **Spawn détaché** : `spawn_chrome` (launcher.rs) n'appelle plus `Browser::launch()` (qui possède et tue le process). À la place, `BrowserConfig::launch()` (l'API bas niveau, déjà publique dans `chromiumoxide`) spawn Chrome, son PID réel est extrait puis le `Child` est **`mem::forget`é immédiatement** — le process OS devient totalement indépendant du cycle de vie de ce process Rust, sans jamais appeler `unsafe`. La connexion CDP se fait ensuite systématiquement via `Browser::connect()` (poll de `probe_existing` jusqu'à ce que l'endpoint réponde), le même chemin déjà utilisé pour l'attache — spawn et attache deviennent structurellement identiques côté chromiumoxide : plus aucune session, pas même la première, ne détient de handle tueur.
+2. **Registre de sessions actives basé fichier** (`profile_dir/.sessions/<pid>`) : chaque session (spawn ou attache) y dépose un marqueur à l'ouverture, le retire à la fermeture. Seule la **dernière** session à se détacher (registre vide après retrait) déclenche le `taskkill /T /F` réel, via le PID Chrome persisté séparément (`profile_dir/chrome.pid`) — peu importe laquelle des N sessions l'a techniquement démarré à l'origine.
+
+**Testé en conditions réelles, protocole MCP stdio complet (pas un test unitaire isolé)** :
+- Handshake `initialize` + `browser_launch` sur un process : spawn réussi, `attached_existing:false`.
+- Un second process lancé pendant que le premier tourne encore, même clé de projet : attache réussie, `attached_existing:true`, même port.
+- `browser_navigate` exécuté avec succès sur la session attachée.
+- Teardown propre vérifié à la fin (registre de sessions + `chrome.pid` correctement supprimés, aucun Chrome orphelin).
+
+**Complété juste après (même session) : kill brutal testé de façon concluante, et un vrai second bug trouvé au passage.** La boucle de test Git Bash initiale s'était heurtée à une translation de PID peu fiable entre MSYS et le PID Windows réel d'un binaire natif piloté par pipe — remplacée par un harnais Node.js (`child_process.spawn`, PID Win32 natif sans traduction) pour un contrôle fiable :
+
+- Session A spawn Chrome, session B s'attache pendant que A tourne (`attached_existing:true` confirmé), A est tuée avec `process.kill(pid, 'SIGKILL')` (vrai kill dur, aucun destructeur Rust ne s'exécute côté A) — B reste vivante et exécute avec succès un `browser_navigate` juste après. **Ce point précis est désormais prouvé empiriquement, pas seulement architecturalement.**
+- **Mais le test a révélé un vrai bug dans le fix lui-même** : une fois A tuée brutalement, son marqueur `.sessions/<pid_A>` ne pouvait plus jamais être retiré (seul son propre `Drop`, qui ne s'exécute jamais sur un kill dur, le fait) — restant en place indéfiniment. Conséquence : quand B se fermait ensuite *proprement*, `deregister_session_and_check_last` voyait toujours ce marqueur zombie dans le registre et concluait à tort qu'une autre session était encore active, donc ne tuait jamais Chrome. **Un seul crash de session suffisait à orpheliner Chrome pour de bon** sur ce profil — exactement la classe de fuite que ce correctif cherchait à éviter, réintroduite par un angle mort du registre lui-même.
+- **Corrigé** : `deregister_session_and_check_last` vérifie désormais chaque marqueur restant via `process_alive` (déjà utilisé ailleurs dans `launcher.rs` pour le verrou de spawn) plutôt que de se fier à la simple présence de fichiers — un marqueur dont le PID ne correspond plus à un process vivant est purgé au passage. Rejoué avec le même harnais Node après correction : marqueurs de A et B tous deux absents, `chrome.pid` absent, **process Chrome réellement terminé** (vérifié via `tasklist` sur le PID exact, pas seulement l'absence du fichier de suivi).
+
+### Impact réel sur un flux de test de bout en bout multi-session
+
+Le vrai gain n'est pas sur la latence d'un appel isolé (`navigate` reste borné par l'hydratation de l'app cible, hors du contrôle de Spectra — voir V8/analyse honnête plus haut) mais sur le **coût d'une session qui meurt au milieu d'une nuit de tests parallèles** :
+- **Avant ce correctif** : la mort d'UNE session (crash, redémarrage Claude Code) forçait TOUTES les sessions attachées au même projet à re-spawn Chrome de zéro (~1,1s) et reperdait tout l'état de navigation en cours.
+- **Après** : les sessions survivantes ne sont jamais interrompues ; la session qui redémarre récupère le Chrome existant en attache quasi-instantanée (`Browser::connect()` après un `probe_existing` qui répond déjà, de l'ordre de quelques dizaines de ms) au lieu d'un spawn complet.
+
+Ce gain n'est pas chiffrable en un pourcentage unique constant (il dépend du nombre de sessions parallèles et de la fréquence des crashs) mais élimine une classe entière de temps perdu qui n'existait dans aucune des 26 vagues précédentes — la fiabilité multi-session n'avait jamais été mise à l'épreuve par un usage réellement parallèle avant cette nuit.
+
+### Reste ouvert pour une prochaine vague
+
+- **Kill dur d'une session non-dernière** : reproduire ce scénario précis de façon fiable (probablement via un harnais PowerShell natif plutôt que Git Bash, pour un contrôle de PID fiable) plutôt que de s'appuyer uniquement sur la preuve architecturale.
+- **`SPECTRA_PREWARM` toujours opt-in par défaut** : la raison documentée en V4 (éviter de spawn un Chrome inutile sur une session Claude Code qui ne touchera jamais Spectra) reste valable et n'est pas remise en cause ici — mais ce correctif rend le partage multi-session strictement plus sûr qu'avant, ce qui pourrait justifier de revisiter ce défaut dans une session dédiée avec mesure d'impact RAM sur un usage réel multi-session, plutôt que de le changer sans données.
+  **Résolu en V28** (voir plus bas) : mesuré avec le même protocole que ce point le suggérait (3 sessions cwd distincts, une seule consommant réellement Spectra) — gain de latence ~96% (1741ms → 63ms), aucun résidu RAM mesuré une fois le TTL de 20s écoulé sur les sessions qui ne l'ont jamais consommé. Défaut basculé en opt-out (`SPECTRA_PREWARM=0` pour revenir à l'ancien comportement).
+
+## V28 — 4 nouvelles capacités : storage state, dialogs, drag&drop, auto-guérison des orphelins
+
+Session dédiée à l'ambition "meilleur testeur IA possible, prêt pour l'open source" plutôt qu'à un correctif ponctuel — quatre ajouts choisis pour leur ratio impact/risque après audit de la surface actuelle (21 tools, cf. V27) contre ce que testent réellement les applis web modernes : authentification persistante, dialogs JS bloquants, drag&drop (kanban, listes réordonnables), et un angle mort de fiabilité découvert *pendant* le test des trois premiers.
+
+### `browser_storage_state` — export/import cookies + localStorage + sessionStorage
+
+Le plus gros levier d'économie de tokens/temps disponible sur une appli authentifiée n'était jusqu'ici pas couvert : sans lui, chaque nouvelle session de test doit rejouer un flow de login complet (snapshot + type×2 + click + wait_for, 5 tools minimum) avant de pouvoir tester quoi que ce soit derrière l'authentification. `action="export"` capture l'état courant (`page.get_cookies()` côté CDP + un `evaluate()` qui itère `localStorage`/`sessionStorage`), `action="import"` le réinjecte (`page.set_cookies()` + un `evaluate()` symétrique).
+
+Contrainte documentée honnêtement plutôt que découverte à l'usage : localStorage/sessionStorage sont intrinsèquement scopés à l'origine du navigateur (comportement natif, pas une limitation Spectra) — `import` doit être appelé APRÈS avoir navigué vers l'origine cible, exactement la même contrainte que `storageState` de Playwright. Les cookies, eux, n'ont pas cette contrainte (`domain`/`path` explicites suffisent, chromiumoxide ne se sert de l'URL de la page courante que comme repli de validation quand ils sont absents).
+
+**Testé en conditions réelles** (serveur HTTP local `127.0.0.1`, pas `file://` — voir piège ci-dessous) :
+1. Pose `localStorage.token=abc123`, `sessionStorage.temp=xyz`, cookie `spectra_test=cookieval` sur la page.
+2. `export` : capture les trois exactement (`{"cookies":[{"name":"spectra_test","value":"cookieval","domain":"127.0.0.1",...}],"origins":[{"local_storage":{"token":"abc123"},"session_storage":{"temp":"xyz"},"origin":"http://127.0.0.1:51283"}]}`).
+3. Efface tout côté page (`localStorage.clear()`, `sessionStorage.clear()`, expiration du cookie) — vérifié vide avant de continuer.
+4. `import` avec l'état exporté : `{"imported_cookies":1,"web_storage_applied":true}`.
+5. Relecture : les trois valeurs sont restaurées à l'identique (`local:"abc123"`, `session:"xyz"`, `cookie:"spectra_test=cookieval"`).
+
+**Piège rencontré pendant le test, pas anticipé** : le premier essai utilisait une page servie en `file://` (plus simple à mettre en place) — l'export de cookies revenait systématiquement vide (`"cookies":[]`), alors que localStorage/sessionStorage fonctionnaient déjà correctement. Cause : Chrome ne supporte pas de vrai jar de cookies sur les origines `file://` (pas de notion d'hôte au sens HTTP) — limitation du navigateur, pas un bug Spectra. Confirmé en rejouant le même test contre un petit serveur HTTP local (`http://127.0.0.1:PORT`) : les cookies fonctionnent alors normalement. Aucune ligne de code changée pour ce point — seulement le protocole de test, corrigé pour rester représentatif d'un vrai cas d'usage (une appli web réelle, jamais testée en `file://`).
+
+### Dialogs JS (alert/confirm/prompt/beforeunload) : auto-acceptés, jamais bloquants
+
+Avant ce correctif, un `alert()`/`confirm()`/`prompt()` posé par la page cible n'avait tout simplement aucun gestionnaire : CDP exige un appel explicite `Page.handleJavaScriptDialog` pour libérer le thread principal de la page, que rien ne pouvait fournir avant le prochain tool call — dans l'intervalle, TOUT (navigate, click, snapshot...) sur cette page reste accroché jusqu'au timeout MCP du client, sans le moindre signal exploitable pour comprendre pourquoi. Un listener sur `Page.javascriptDialogOpening` (`Page.enable()` ajouté à `ensure_observing`, aux côtés de `Runtime.enable`/`Network.enable` déjà là) accepte immédiatement chaque dialog (équivalent "OK") et journalise l'évènement dans le ledger existant (nouveau variant `LedgerEvent::Dialog`) plutôt que de le laisser disparaître silencieusement — visible a posteriori via `browser_report`.
+
+**Testé en conditions réelles** : clic sur un bouton posant `alert('hello-from-alert')` — réponse en **19-30 ms** (mesuré sur 2 runs), aucune erreur, page immédiatement réutilisable ensuite (`1+1` évalué avec succès juste après). `browser_report` compte bien `summary.dialogs:1` et l'évènement capturé porte le message exact : `{"kind":"Dialog","dialog_type":"alert","message":"hello-from-alert","auto_accepted":true}`.
+
+### `browser_drag` — glisser-déposer compatible librairies DnD JS
+
+Composé des mêmes primitives `Input.dispatchMouseEvent` que `browser_click` (déjà en place depuis la V1), mais avec plusieurs `mouseMoved` intermédiaires (5 par défaut, configurable via `steps`) entre départ et arrivée au lieu d'un téléportement direct. Nécessaire car les librairies DnD JS courantes (dnd-kit — utilisée par le kanban CRM du projet qui a motivé cet ajout, react-dnd, sortablejs) arment leur capteur de pointeur sur un vrai déplacement progressif et ignorent un unique saut de position A à B.
+
+**Testé en conditions réelles** contre une page de test avec un capteur mousedown/mousemove/mouseup fait main (délibérément pas l'API `draggable` HTML5 native, que `Input.dispatchMouseEvent` ne déclenche pas — CDP n'émet que des évènements souris bas niveau, pas les évènements `dragstart`/`dragover` du protocole HTML5 DnD, qui a son propre modèle d'évènements distinct) : glisser l'élément "A" sur l'élément "C" d'une liste de 3 produit `"dropped item-a onto item-c (moves=5)"` côté page — les 5 `mouseMoved` intermédiaires ont bien armé le capteur (un test préalable dans la page elle-même exige `moveCount >= 2` pour distinguer un vrai drag d'un simple clic accidentel).
+
+Fait notable, pas anticipé avant de lire le snapshot réel : les `<li>` de la liste testée n'ont eux-mêmes AUCUNE ref dans l'arbre d'accessibilité (pas de rôle interactif/nommé) — seul leur `StaticText` interne en a une. `browser_drag` cible sans problème cette ref texte : `Input.dispatchMouseEvent` dispatche à des coordonnées écran, pas à un élément DOM précis, et Chrome fait son propre hit-test à cet endroit (qui bulle jusqu'au `<li>` parent) indépendamment de quel noeud a servi à calculer le centre.
+
+### Auto-guérison des Chrome orphelins au démarrage — trouvé EN testant les trois features ci-dessus, pas anticipé
+
+Pendant le nettoyage après les tests V28, `tasklist` a révélé **3 process Chrome vivants sans aucun `spectra-server.exe` vivant pour les piloter** — dont un provenant du harnais de test Node de cette session lui-même (`process.kill(pid)` sur le process wrapper spectra-server, sans lui laisser le temps de fermer stdin proprement). Cause racine : le registre de sessions actives (V27) et son nettoyage reposent entièrement sur `Drop` — or `Drop` ne peut, par construction, JAMAIS s'exécuter sur un process tué de force (`TerminateProcess` sur Windows, `SIGKILL` sur Unix) : aucun code utilisateur ne reçoit la main dans ce cas, dans n'importe quel langage. C'est une limitation fondamentale de tout mécanisme de nettoyage basé sur le cycle de vie d'un process (vraie aussi pour Playwright/Puppeteer/Selenium), pas un bug de la logique V27 elle-même — mais un angle mort qu'aucune des 27 vagues précédentes n'avait rencontré, faute d'avoir jusqu'ici testé un hard-kill du DERNIER processus attaché à un profil (V27 avait validé A survit au hard-kill de B, pas le cas où il ne reste qu'une seule session et qu'elle meurt brutalement).
+
+**Le fix, pas un simple correctif du symptôme** : puisqu'aucun code ne peut réagir AU MOMENT du hard-kill, la seule option est de détecter et nettoyer A POSTERIORI — au prochain démarrage d'un serveur. `launcher::sweep_orphaned_chromes()`, appelée une fois tout au début de `main()` avant même `SpectraTools::new()`, parcourt tous les profils connus (`%LOCALAPPDATA%\Spectra\profiles\*`), et pour chacun : si `chrome.pid` pointe vers un process réellement vivant MAIS qu'aucun marqueur de `.sessions/` ne correspond à un process vivant, tue ce Chrome orphelin (réutilise `kill_shared_chrome`, déjà existant). Coût quasi nul sur le chemin nominal (aucun profil orphelin) : la fonction lit juste un fichier par profil et s'arrête immédiatement si absent.
+
+**Testé en conditions réelles, pas en théorie** : au moment du test, 68 dossiers de profils existaient sur disque (accumulation normale au fil des sessions — un dossier de profil vide sans Chrome vivant ne coûte que de l'espace disque, jamais de RAM), dont exactement 3 avec un Chrome réellement orphelin. Un lancement du binaire (juste le handshake `initialize`, sans `browser_launch`) a produit :
+```
+sweep: Chrome orphelin détecté sur le profil ...\c346ae3dcc70 (pid 11048, aucune session vivante) — nettoyage
+sweep: Chrome orphelin détecté sur le profil ...\cd63794bc6a5 (pid 24328, aucune session vivante) — nettoyage
+sweep: Chrome orphelin détecté sur le profil ...\d40380111bef (pid 24668, aucune session vivante) — nettoyage
+```
+Revérifié après coup : `tasklist` ne montre plus aucun `chrome.exe`, les 3 fichiers `chrome.pid` correspondants ont été supprimés. Les 65 autres profils (déjà proprement nettoyés par leur session d'origine, ou jamais spawnés avec un `chrome.pid` résiduel) n'ont déclenché aucune action, confirmant que le balayage ne touche que les cas réellement orphelins.
+
+### Suite de non-régression complète (binaire debug, avant déploiement release)
+
+18 assertions automatisées (harnais Node, protocole MCP stdio réel — pas de mock) : export/import storage state (7), dialog handling (5), drag&drop (3), plus les 3 vérifications de bout en bout (launch, navigate, non-blocage) — toutes vertes après correction du protocole de test (`file://` → serveur HTTP local pour les cookies). Binaire release rebuild et redéployé sur `~/.spectra/bin/spectra-server.exe` après cette suite, pas avant.
+
+### Reste ouvert pour une prochaine vague
+
+- **`browser_drag` sur de vraies librairies DnD tierces** : testé ici contre un capteur mousedown/mousemove/mouseup fait main (fidèle au modèle d'évènements réel de dnd-kit/react-dnd/sortablejs), pas encore contre dnd-kit lui-même en conditions réelles (ex: le kanban CRM qui a motivé cet ajout) — à faire lors d'une prochaine session de test applicatif.
+- **Dialogs `prompt()`** : auto-acceptés avec un texte vide (`accept()` sans `prompt_text`) — pas encore testé explicitement si un site distingue "OK avec texte vide" de "Annuler" de façon significative pour son flow ; un paramètre pour fournir un texte de prompt par défaut (ou piloter accept/dismiss par appel) reste une extension possible si un cas d'usage réel l'exige.
+- **`browser_storage_state` multi-origine** : un seul objet `origins` exporté (celui de la page active) — une appli avec un flow SSO sur un domaine séparé nécessiterait d'exporter/importer séparément depuis chaque origine pertinente, pas encore automatisé.
+
+## V29 — suite de tests committée + bug confirmé : durée de vie des refs
+
+Session de clôture : convertir la rigueur empirique des 28 vagues précédentes (jusqu'ici uniquement des scripts scratchpad éphémères, jamais rejouables) en une vraie suite de tests versionnée (`tests/smoke.mjs`, 23 tools couverts, protocole MCP stdio réel). En l'écrivant, ce test a immédiatement révélé un bug réel et significatif — exactement la valeur d'avoir enfin une suite reproductible plutôt que des scripts jetables.
+
+### Bug confirmé : les refs `[eN]` sont renumérotées à CHAQUE capture, pas seulement à la navigation
+
+Constat en écrivant `tests/smoke.mjs` : un formulaire rempli en plusieurs étapes (`browser_type` sur l'email, `browser_select_option` sur un pays, `browser_click` sur Submit — trois refs capturées lors d'un SEUL `browser_snapshot` initial, un pattern d'usage naturel pour un agent) a échoué silencieusement de deux façons différentes :
+- Le `browser_type` a "réussi" (aucune erreur) mais tapé le texte dans le mauvais élément (le `<label>` du champ, pas le `<input>` lui-même — les deux partagent le même nom accessible "Email ").
+- Le `browser_select_option` suivant a "réussi" (aucune erreur) mais modifié le mauvais élément — un `<textarea>` sans rapport plutôt que le `<select>` visé.
+
+**Root cause identifiée en lisant `refs.rs`** : chaque action qui retourne un snapshot (click/type/select_option/...) recapture l'intégralité de l'arbre d'accessibilité et RÉASSIGNE les refs `e0, e1, e2...` par pur ordre de parcours (`make_ref(index)` dans `snapshot.rs`), puis `crate::refs::store()` REMPLACE entièrement l'ancienne table. Or taper du texte dans un champ ajoute sa valeur comme un nouveau nœud `StaticText` visible dans l'arbre d'accessibilité (`[e5] StaticText "test@example.com"` apparaît sous le `textbox`) — ce qui décale la numérotation de TOUT ce qui suit dans le document. Une ref capturée avant cette action ("e7" = le combobox pays) peut désigner un élément totalement différent après ("e7" = le textarea message).
+
+Le commentaire de `refs.rs` documente précisément l'intention inverse ("toute ref antérieure devient invalide (erreur stale_ref explicite plutôt qu'un fallback silencieux sur le mauvais élément)") — mais cette garantie n'est vraie que si la ref n'existe PLUS DU TOUT dans la nouvelle table. Si la nouvelle table a, par coïncidence, une entrée avec le MÊME nom de ref pointant vers un AUTRE noeud (le cas structurellement probable ici, puisque le nombre total de refs ne change pas ou peu), `resolve()` retourne ce nouveau backend_node_id sans la moindre erreur — exactement le fallback silencieux que le design voulait éviter, réintroduit par un angle mort entre l'intention et l'implémentation.
+
+**Pourquoi pas corrigé ce soir** : la vraie correction (identité de ref stable par `backend_node_id`, persistante tant que le nœud existe, plutôt qu'un recalcul positionnel à chaque capture) touche le cœur de `refs.rs`/`snapshot.rs` — une portée trop large pour une session de clôture, et un risque de régression sur une infrastructure fraîchement stabilisée (registre de sessions V27) sans le même niveau de test dédié. Choix assumé : documenter le bug précisément (root cause, reproduction, portée du vrai fix) plutôt que de le corriger à la va-vite, et mitiger IMMÉDIATEMENT le risque côté usage.
+
+**Mitigation livrée ce soir** : avertissement explicite ajouté à deux endroits — la description du tool `browser_snapshot` lui-même, et surtout les `instructions` du serveur MCP (`get_info()`, visibles à TOUT agent dès la connexion, sans avoir à lire la doc d'un tool précis) : ne jamais réutiliser une ref issue d'un appel qui n'est pas le tout dernier, toujours relire le snapshot le plus récent avant de cibler un nouvel élément. `tests/smoke.mjs` a été réécrit pour suivre cette règle (un `freshSnapshotText()` rappelé avant chaque ref) — 23/23 assertions vertes de façon stable sur 4 runs consécutifs une fois corrigé.
+
+**Vrai fix pour une prochaine session** : identité de ref stable par `backend_node_id` — table persistante `backend_id → ref` par page (pas remplacée à chaque capture, seulement complétée), assignant une NOUVELLE ref uniquement aux nœuds jamais vus, en réutilisant la même ref pour un nœud déjà connu. Élimine la classe de bug entièrement plutôt que de la contourner par la discipline de l'agent.
+
+### Observation non confirmée, notée par honnêteté plutôt que passée sous silence
+
+Pendant l'écriture de ce test, une exécution isolée a échoué sur trois assertions consécutives juste après un `browser_tabs(action="close")` (upload de fichier, storage state, drag — toutes basées sur un `browser_evaluate`/`browser_snapshot` sans `page_id` explicite juste après la fermeture d'un onglet). Hypothèse : une course entre l'événement CDP `Target.targetDestroyed` (traité de façon asynchrone par le handler) et `ensure_active_page()`, qui interroge `driver.pages()` directement plutôt que de préférer les pages déjà connues côté `self.pages`. **Non reproduit sur 4 runs consécutifs ensuite** avec un code par ailleurs inchangé — peut-être aussi une conséquence du bug de refs ci-dessus plutôt qu'un bug distinct. Noté ici sans être corrigé : preuve insuffisante pour justifier de toucher à la logique de sélection de page active (fraîchement stabilisée en V27) sans un protocole de reproduction fiable d'abord.
+
+### Suite de tests committée
+
+`tests/smoke.mjs` (23 tools) + `tests/fixtures/smoke-page.html` — remplace les scripts scratchpad éphémères utilisés jusqu'ici pour valider chaque vague. Documenté dans le README (section "Tests"). Prérequis de clôture pour l'ambition "prêt pour l'open source" : n'importe quel futur contributeur (ou une CI) peut désormais rejouer la même rigueur empirique que celle de ce document, plutôt que de devoir faire confiance au récit seul.

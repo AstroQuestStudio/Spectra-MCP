@@ -1,205 +1,455 @@
+// Descriptions volontairement télégraphiques : les schémas d'outils sont
+// rechargés dans le contexte de l'agent à CHAQUE session, chaque mot coûte.
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaunchParams {
-    #[schemars(description = "Répertoire absolu du projet courant (sert de clé de session Chrome). Par défaut, le cwd du serveur.")]
+    #[schemars(description = "Dossier projet (clé de session). Défaut: cwd")]
     pub project: Option<String>,
-    #[schemars(description = "\"attach\" pour rattacher un Chrome existant uniquement, \"spawn\" pour forcer un nouveau, \"auto\" (défaut) pour essayer attach puis spawn")]
+    #[schemars(description = "auto (défaut) | attach | spawn")]
     pub mode: Option<String>,
-    #[schemars(description = "Lancer Chrome en headless (défaut: false, fenêtre visible)")]
+    #[schemars(description = "Sans fenêtre (défaut: non)")]
     pub headless: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PageScopedParams {
-    #[schemars(description = "Identifiant de page/onglet ciblé (voir browser_tabs). Défaut: page active.")]
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
-    #[schemars(description = "Si true et qu'un snapshot précédent existe pour cette page, retourne un résumé compact du changement (lignes ajoutées/retirées) plutôt que l'arbre complet. Défaut: false.")]
+    #[schemars(description = "Seulement les changements depuis le dernier état")]
     pub diff_only: Option<bool>,
-    #[schemars(description = "Si true, ajoute une liste \"a11y_issues\" de problèmes d'accessibilité basiques détectés (nom accessible manquant sur élément interactif, image sans alt, rôles ARIA imbriqués de façon incohérente). Détection volontairement simple, pas un remplacement d'axe-core/Lighthouse. Défaut: false.")]
+    #[schemars(skip)]
     pub check_a11y: Option<bool>,
-    #[schemars(description = "Niveau de détail du texte retourné, pour contrôler le coût en tokens : \"full\" (défaut) l'arbre complet avec la hiérarchie structurelle ; \"compact\" ne garde que les éléments actionnables/nommés (retire les nœuds structurels purs comme main/banner/paragraph sans nom) ; \"refs_only\" une seule ligne par ref sans indentation ni hiérarchie, le minimum pour cibler un clic. Sans effet si diff_only=true (déjà minimal).")]
+    #[schemars(skip)]
     pub detail: Option<String>,
-    #[schemars(description = "Ref d'un snapshot précédent (ex: \"e12\") pour ne capturer QUE le sous-arbre enraciné à cet élément (ex: une modale ouverte) au lieu de la page entière. Réduit fortement le texte retourné sur les pages denses. Si la ref ne correspond plus à aucun nœud du DOM actuel (élément disparu/recréé), retourne un message explicite plutôt qu'un arbre vide silencieux.")]
+    #[schemars(description = "smart (défaut, compact) | full (tout) | read (texte lisible)")]
+    pub mode: Option<String>,
+    #[schemars(description = "Budget de caractères (défaut 4000 ≈ 1150 jetons)")]
+    pub max_chars: Option<usize>,
+    #[schemars(description = "Limiter au sous-arbre de cette ref")]
     pub root_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NavigateParams {
-    #[schemars(description = "URL de destination (http/https)")]
+    #[schemars(description = "URL, ou back | forward | reload")]
     pub url: String,
-    #[schemars(description = "\"load\" (défaut) ou \"networkidle\"")]
+    #[schemars(description = "load (défaut) | networkidle")]
     pub wait_until: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
+    #[schemars(skip)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RefParams {
-    #[schemars(description = "Référence d'élément issue d'un browser_snapshot précédent (ex: \"e12\")")]
+    #[schemars(description = "Ref (ex: e12)")]
     pub r#ref: String,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
-    #[schemars(description = "Si true, retourne un résumé compact des nœuds ajoutés\\retirés\\modifiés depuis le snapshot précédent de cette page, plutôt que l'arbre complet. Défaut: false.")]
+    #[schemars(skip)]
     pub diff_only: Option<bool>,
+    #[schemars(skip)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TypeParams {
-    #[schemars(description = "Référence d'élément issue d'un browser_snapshot précédent")]
     pub r#ref: String,
     #[schemars(description = "Texte à saisir")]
     pub text: String,
-    #[schemars(description = "Appuyer sur Entrée après la saisie (défaut: false)")]
+    #[schemars(description = "Entrée après la saisie")]
     pub submit: Option<bool>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
-    #[schemars(description = "Si true, retourne un résumé compact des nœuds ajoutés\\retirés\\modifiés depuis le snapshot précédent de cette page, plutôt que l'arbre complet. Défaut: false.")]
+    #[schemars(skip)]
     pub diff_only: Option<bool>,
+    #[schemars(skip)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FormField {
+    #[schemars(description = "Ref (e12) OU libellé du champ (Prénom) ; « Question > Option » si des options se répètent")]
     pub r#ref: String,
+    #[schemars(description = "Texte ; option d'une liste ; oui/non pour case, radio, interrupteur")]
     pub value: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FillFormParams {
-    #[schemars(description = "Liste de champs à remplir en un seul appel")]
     pub fields: Vec<FormField>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
-    #[schemars(description = "Si true, retourne un résumé compact des nœuds ajoutés\\retirés\\modifiés depuis le snapshot précédent de cette page, plutôt que l'arbre complet. Défaut: false.")]
+    #[schemars(skip)]
     pub diff_only: Option<bool>,
+    #[schemars(skip)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SelectOptionParams {
     pub r#ref: String,
-    #[schemars(description = "Valeur de l'option à sélectionner")]
+    #[schemars(description = "Texte ou valeur de l'option")]
     pub value: String,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
-    #[schemars(description = "Si true, retourne un résumé compact des nœuds ajoutés\\retirés\\modifiés depuis le snapshot précédent de cette page, plutôt que l'arbre complet. Défaut: false.")]
+    #[schemars(skip)]
     pub diff_only: Option<bool>,
+    #[schemars(skip)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenshotParams {
-    #[schemars(description = "Référence d'un élément précis à capturer (sinon page entière ou viewport)")]
+    #[schemars(description = "Élément à capturer (sinon viewport)")]
     pub r#ref: Option<String>,
-    #[schemars(description = "Capturer la page entière (scroll complet), défaut: false (viewport visible)")]
+    #[schemars(description = "Page entière")]
     pub full_page: Option<bool>,
-    #[schemars(description = "\"png\" (défaut) ou \"webp\"")]
+    #[schemars(skip)]
     pub format: Option<String>,
+    #[schemars(skip)]
+    pub max_width: Option<u32>,
+    #[schemars(skip)]
+    pub quality: Option<u8>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FindParams {
+    #[schemars(description = "Ce que tu cherches: texte, et/ou rôle (bouton, lien, champ, case, onglet, titre)")]
+    pub query: String,
+    #[schemars(description = "Résultats max (défaut 8)")]
+    pub limit: Option<usize>,
+    #[schemars(description = "Filtrer par rôle (bouton, lien, champ…)")]
+    pub role: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadParams {
+    #[schemars(description = "Limiter à cet élément (sinon contenu principal)")]
+    pub r#ref: Option<String>,
+    #[schemars(description = "Reprise de lecture (caractères)")]
+    pub offset: Option<usize>,
+    #[schemars(description = "Taille max (défaut 4000)")]
+    pub max_chars: Option<usize>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PressParams {
+    #[schemars(description = "Touche ou combinaison: Enter, Escape, Tab, ArrowDown, Control+a, Shift+Tab, a…")]
+    pub key: String,
+    #[schemars(description = "Donner d'abord le focus à cet élément")]
+    pub r#ref: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+    #[schemars(skip)]
+    pub diff_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScrollParams {
+    #[schemars(description = "down (défaut) | up | top | bottom")]
+    pub direction: Option<String>,
+    #[schemars(description = "Pixels (défaut: une page)")]
+    pub amount: Option<i64>,
+    #[schemars(description = "Amener cet élément dans la vue")]
+    pub r#ref: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitForParams {
-    #[schemars(description = "Attendre que ce texte apparaisse dans la page")]
+    #[schemars(description = "Texte attendu")]
     pub text: Option<String>,
-    #[schemars(description = "Attendre que cette ref existe/soit visible")]
+    #[schemars(description = "Ref attendue (visible)")]
     pub r#ref: Option<String>,
-    #[schemars(description = "Délai maximum en millisecondes (défaut: 5000)")]
+    #[schemars(description = "Délai max ms (défaut 5000)")]
     pub timeout_ms: Option<u64>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ConsoleMessagesParams {
-    #[schemars(description = "\"error\", \"warning\", ou \"all\" (défaut)")]
+    #[schemars(description = "error | warning | all")]
     pub level: Option<String>,
-    #[schemars(description = "Ne retourner que les messages vus après ce timestamp (ms epoch)")]
+    #[schemars(description = "Après ce timestamp ms")]
     pub since_ts: Option<u64>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NetworkRequestsParams {
-    #[schemars(description = "\"4xx\", \"5xx\", ou \"all\" (défaut)")]
+    #[schemars(description = "4xx | 5xx | all")]
     pub status_filter: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NetworkRequestDetailParams {
-    #[schemars(description = "Identifiant de requête retourné par browser_network_requests")]
     pub request_id: String,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct EvaluateParams {
-    #[schemars(description = "Expression JavaScript à exécuter dans le contexte de la page")]
+    #[schemars(description = "Expression JS")]
     pub expression: String,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PerformanceMetricsParams {
-    #[schemars(description = "Identifiant de page\\onglet ciblé (voir browser_tabs). Défaut: page active.")]
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TabsParams {
-    #[schemars(description = "\"list\", \"new\", \"close\", ou \"select\"")]
+    #[schemars(description = "list | new | close | select | clean")]
     pub action: String,
+    #[schemars(skip)]
+    pub project: Option<String>,
     pub page_id: Option<String>,
-    #[schemars(description = "URL pour action=\"new\"")]
+    #[schemars(description = "URL pour new")]
     pub url: Option<String>,
+    #[schemars(description = "Pour new : contexte isolé (cookies et sessions séparés, même Chrome)")]
+    pub isolated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileUploadParams {
+    #[schemars(description = "Ref de l'<input type=file> lui-même")]
     pub r#ref: String,
-    #[schemars(description = "Chemins absolus des fichiers à uploader")]
+    #[schemars(description = "Chemins absolus")]
     pub paths: Vec<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RunRecipeParams {
-    #[schemars(description = "Nom du projet (dossier contenant .spectra/recipes/)")]
+    #[schemars(skip)]
     pub project: String,
-    #[schemars(description = "Nom de la recipe, sans extension .mjs")]
+    #[schemars(description = "Nom sans .mjs")]
     pub recipe: String,
-    #[schemars(description = "Arguments JSON passés à la recipe")]
     pub args: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SessionsParams {
-    #[schemars(description = "\"list\" (défaut) pour voir les sessions actives, \"close\" pour en fermer une, \"close_all\" pour tout fermer d'un coup (arrête tous les Chrome spawnés par ce serveur)")]
+    #[schemars(description = "list | close | close_all")]
     pub action: String,
-    #[schemars(description = "Clé de projet à fermer (requis si action=\"close\")")]
+    #[schemars(skip)]
     pub project: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReportParams {
-    #[schemars(description = "Ne compiler que les évènements depuis ce timestamp ms epoch (défaut: depuis le début de la session)")]
+    #[schemars(description = "Depuis ce timestamp ms")]
     pub since_ts: Option<u64>,
+    #[schemars(skip)]
     pub project: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SequenceAction {
-    #[schemars(description = "\"click\", \"type\", \"select_option\"")]
+    #[schemars(description = "click | type | select_option | hover | press")]
     pub op: String,
-    #[schemars(description = "Référence d'élément issue d'un browser_snapshot précédent")]
+    #[schemars(description = "Ref (inutile pour press sans focus)")]
     pub r#ref: String,
-    #[schemars(description = "Valeur pour \"type\"/\"select_option\" (ignoré pour \"click\")")]
+    #[schemars(description = "Texte (type), option (select_option), touche (press)")]
     pub value: Option<String>,
-    #[schemars(description = "\"abort_sequence\" (défaut) ou \"skip_and_continue\" en cas d'échec de cette étape")]
+    #[schemars(skip)]
     pub on_error: Option<String>,
-    #[schemars(description = "Étiquette libre pour identifier l'étape dans le rapport")]
+    #[schemars(skip)]
     pub label: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ActSequenceParams {
-    #[schemars(description = "Liste d'actions à exécuter séquentiellement sans repasser par un tour de raisonnement entre chaque étape")]
-    pub actions: Vec<SequenceAction>,
+pub struct StorageStateParams {
+    #[schemars(description = "export | import")]
+    pub action: String,
+    #[schemars(description = "Pour import: l'objet d'un export")]
+    pub state: Option<serde_json::Value>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
-    #[schemars(description = "Si true, ajoute au résultat un résumé compact (\"snapshot\") des nœuds ajoutés\\retirés\\modifiés depuis le snapshot précédent de cette page, capturé une seule fois après la dernière étape exécutée (pas par étape). Défaut: false (aucun snapshot retourné, comportement historique).")]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DragParams {
+    pub from_ref: String,
+    pub to_ref: String,
+    #[schemars(description = "Étapes intermédiaires (défaut 5)")]
+    pub steps: Option<u32>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+    #[schemars(skip)]
     pub diff_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ActSequenceParams {
+    pub actions: Vec<SequenceAction>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+    #[schemars(skip)]
+    pub diff_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ContextParams {
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BudgetParams {
+    #[schemars(description = "status (défaut) | set | reset | off")]
+    pub action: Option<String>,
+    #[schemars(description = "Limite en jetons (pour set)")]
+    pub max_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AuditParams {
+    #[schemars(description = "Accessibilité (défaut oui)")]
+    pub a11y: Option<bool>,
+    #[schemars(description = "Performance (défaut oui)")]
+    pub perf: Option<bool>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SourceParams {
+    #[schemars(description = "Ref de l'élément")]
+    pub r#ref: Option<String>,
+    #[schemars(description = "Texte affiché à retrouver dans le code")]
+    pub text: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VisualParams {
+    #[schemars(description = "compare (défaut) | baseline | accept | list")]
+    pub action: Option<String>,
+    #[schemars(description = "Nom de la référence (défaut: page)")]
+    pub name: Option<String>,
+    #[schemars(description = "Un seul élément (sinon la vue)")]
+    pub r#ref: Option<String>,
+    #[schemars(description = "Page entière")]
+    pub full_page: Option<bool>,
+    #[schemars(description = "Tolérance couleur (défaut 18)")]
+    pub tolerance: Option<f64>,
+    #[schemars(description = "Refs à masquer (horloge, avatar…)")]
+    pub ignore_refs: Option<Vec<String>>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecipeParams {
+    #[schemars(description = "record | stop | run | list | show | delete | expect")]
+    pub action: String,
+    #[schemars(description = "Nom de la recette")]
+    pub name: Option<String>,
+    #[schemars(description = "Description (record)")]
+    pub description: Option<String>,
+    #[schemars(description = "Texte à vérifier (expect)")]
+    pub text: Option<String>,
+    #[schemars(description = "Variables du rejeu : {nom: valeur}")]
+    pub args: Option<std::collections::HashMap<String, String>>,
+    #[schemars(description = "À stop : {valeur littérale: nom de variable} pour ne pas écrire une valeur dans la recette")]
+    pub vars: Option<std::collections::HashMap<String, String>>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SuiteParams {
+    #[schemars(description = "Recettes à lancer (défaut: toutes)")]
+    pub names: Option<Vec<String>>,
+    #[schemars(description = "Recette lancée d'abord et seule (ex. connexion) ; la session reste pour les autres")]
+    pub setup: Option<String>,
+    #[schemars(description = "Onglets en parallèle (défaut 3, max 6)")]
+    pub parallel: Option<usize>,
+    #[schemars(description = "Un contexte isolé (cookies séparés) par recette")]
+    pub isolated: Option<bool>,
+    #[schemars(description = "Variables des recettes {nom: valeur}")]
+    pub args: Option<std::collections::HashMap<String, String>>,
+    #[schemars(description = "Onglets en échec gardés ouverts pour inspection (défaut 1, max 4 ; 0 = tous fermés)")]
+    pub keep_failed: Option<usize>,
+    #[schemars(description = "Délai max par recette en secondes (défaut 120)")]
+    pub timeout_s: Option<u64>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
 }

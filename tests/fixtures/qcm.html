@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Quiz d'essai</title>
+<style>body{font-family:system-ui;max-width:640px;margin:2rem auto}fieldset{margin:1rem 0}</style>
+</head>
+<body>
+<h1>Quiz d'essai</h1>
+<form id="quiz">
+  <label>Prénom <input name="prenom" type="text"></label><br>
+  <label>Email <input name="email" type="email"></label><br>
+  <label>Niveau
+    <select name="niveau">
+      <option value="deb">Débutant</option>
+      <option value="int">Intermédiaire</option>
+      <option value="exp">Expert</option>
+    </select>
+  </label>
+
+  <fieldset role="radiogroup" aria-label="Capitale de la France">
+    <legend>Capitale de la France ?</legend>
+    <label><input type="radio" name="q1" value="paris"> Paris</label>
+    <label><input type="radio" name="q1" value="lyon"> Lyon</label>
+    <label><input type="radio" name="q1" value="oui"> Oui</label>
+  </fieldset>
+
+  <fieldset role="radiogroup" aria-label="La Terre est ronde">
+    <legend>La Terre est ronde ?</legend>
+    <label><input type="radio" name="q2" value="oui"> Oui</label>
+    <label><input type="radio" name="q2" value="non"> Non</label>
+  </fieldset>
+
+  <label><input type="checkbox" name="cgu"> J'accepte les conditions</label><br>
+  <button type="submit">Valider</button>
+</form>
+<p id="resultat" role="status"></p>
+<script>
+document.getElementById('quiz').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  document.getElementById('resultat').textContent =
+    'Reçu: ' + JSON.stringify(Object.fromEntries(f.entries()));
+});
+</script>
+</body>
+</html>

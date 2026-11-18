@@ -24,3 +24,6 @@ chromiumoxide_types = "0.7"
 sha2 = "0.10"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# décodage/encodage des captures pour l'empreinte visuelle (MIT/Apache-2.0)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

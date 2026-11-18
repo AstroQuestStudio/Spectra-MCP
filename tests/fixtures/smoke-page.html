@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Spectra smoke test page</title></head>
+<body>
+  <h1>Spectra smoke test</h1>
+
+  <form id="form">
+    <label>Email <input id="email" type="text" name="email"></label>
+    <label>Message <textarea id="message" name="message"></textarea></label>
+    <select id="country">
+      <option value="">--</option>
+      <option value="fr">France</option>
+      <option value="be">Belgique</option>
+    </select>
+    <button id="submitBtn" type="button" onclick="document.getElementById('formResult').textContent = 'submitted:' + document.getElementById('email').value">Submit</button>
+  </form>
+  <div id="formResult">not-submitted</div>
+
+  <button id="clickMe" onclick="this.textContent = 'clicked'; console.log('click event fired'); console.error('sample error for console test')">Click me</button>
+
+  <div id="hoverTarget" style="width:100px;height:40px;background:#eee;" onmouseenter="this.textContent='hovered'">hover-here</div>
+
+  <button id="alertBtn" onclick="alert('smoke-alert')">Trigger alert</button>
+
+  <ul id="list" style="list-style:none;padding:0;width:200px;">
+    <li id="item-1" style="padding:8px;border:1px solid #333;">One</li>
+    <li id="item-2" style="padding:8px;border:1px solid #333;">Two</li>
+    <li id="item-3" style="padding:8px;border:1px solid #333;">Three</li>
+  </ul>
+  <div id="dropResult">no-drop</div>
+
+  <input id="fileInput" type="file" style="opacity:0.01;position:absolute;">
+  <div id="fileResult">no-file</div>
+
+  <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==">
+
+  <button id="fetchBtn" onclick="fetch('/api/ping').then(r => r.json()).then(d => document.getElementById('fetchResult').textContent = JSON.stringify(d))">Fetch</button>
+  <div id="fetchResult">no-fetch</div>
+
+  <script>
+    let dragging = null, moveCount = 0;
+    document.querySelectorAll('#list li').forEach(li => {
+      li.addEventListener('mousedown', () => { dragging = li.id; moveCount = 0; });
+    });
+    document.addEventListener('mousemove', () => { if (dragging) moveCount++; });
+    document.querySelectorAll('#list li').forEach(li => {
+      li.addEventListener('mouseup', () => {
+        if (dragging && dragging !== li.id && moveCount >= 2) {
+          document.getElementById('dropResult').textContent = `dropped ${dragging} onto ${li.id}`;
+        }
+        dragging = null;
+      });
+    });
+    document.getElementById('fileInput').addEventListener('change', (e) => {
+      document.getElementById('fileResult').textContent = e.target.files.length ? e.target.files[0].name : 'no-file';
+    });
+  </script>
+</body>
+</html>

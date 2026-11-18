@@ -1,0 +1,1 @@
+spectra smoke test upload fixture

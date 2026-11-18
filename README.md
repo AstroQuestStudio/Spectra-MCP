@@ -62,7 +62,7 @@ Manually add the following entry to your MCP configuration (`~/.claude.json` or 
 
 If your client does not expand environment variables in this field, use the absolute path of the installed binary instead.
 
-Once added, `/mcp` in Claude Code should list `spectra` with its 21 tools available.
+Once added, `/mcp` in Claude Code should list `spectra` with its 33 tools available.
 
 ## Emergency cleanup
 
@@ -110,13 +110,25 @@ browser_sessions(action="close_all")
 | `browser_network_requests` | Network requests grouped by domain/status |
 | `browser_network_request_detail` | Full detail of a request (headers, status) |
 | `browser_evaluate` | Runs a JavaScript expression in the page |
-| `browser_performance_metrics` | Measures the Core Web Vitals of the active page (LCP, CLS, FCP, TTFB) |
 | `browser_tabs` | Lists/opens/closes/selects a tab |
 | `browser_file_upload` | Uploads files to an `<input type=file>` |
 | `browser_run_recipe` | Runs a `.mjs` recipe from the current project |
 | `browser_sessions` | Lists, closes one, or closes all Chrome sessions |
 | `browser_report` | Compiles the session log (navigations, actions, errors) into a structured report |
 | `browser_act_sequence` | Runs a sequence of actions (`click`/`type`/`select_option`) in a single call, without going back through a reasoning turn between steps. With `diff_only=true`, adds a compact summary of the change (captured once, after the last step) |
+| `browser_find` | Searches the whole page (link text included) and returns ≤ 8 lines `[ref role name]`; accepts role words such as "button save". The cheapest way to target an element |
+| `browser_read` | Readable main content (articles, docs, tables), paginated, without refs |
+| `browser_press` | Presses a key or combination (Enter, Escape, Tab, Control+a…), with optional focus on a ref |
+| `browser_scroll` | Scrolls (down/up/top/bottom) or brings a ref into view |
+| `browser_drag` | Drag and drop between two refs |
+| `browser_context` | Copilot mode: the user's selection, active field, last click and tabs, as ready-to-use refs |
+| `browser_storage_state` | Saves/restores cookies and storage to reuse a signed-in session |
+| `browser_audit` | Accessibility + performance audit: score /100, defects with refs, LCP/CLS/weight/DOM size |
+| `browser_visual` | Visual regression: baseline, compare, accept, list (image shown only when there is a difference) |
+| `browser_budget` | Token budget gauge: status, set, reset, off; responses shorten from 80 % of the limit |
+| `browser_source` | Where does this element come from? file:line (React dev), components, code according to Cortex |
+| `browser_recipe` | Record, replay, list, show, delete and assert user journeys without spending tokens (no secret is ever written) |
+| `browser_suite` | Runs recipes in parallel (tabs of a single Chrome), one line per success, detailed failures |
 
 ## Per-project extensibility
 

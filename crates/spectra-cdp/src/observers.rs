@@ -4,6 +4,9 @@ use chromiumoxide::cdp::browser_protocol::network::{
     EnableParams as NetworkEnableParams, EventLoadingFailed, EventRequestWillBeSent,
     EventResponseReceived,
 };
+use chromiumoxide::cdp::browser_protocol::page::{
+    EnableParams as PageEnableParams, EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
+};
 use chromiumoxide::cdp::js_protocol::runtime::{
     EnableParams as RuntimeEnableParams, EventConsoleApiCalled, EventExceptionThrown,
 };
@@ -24,11 +27,12 @@ fn registry() -> &'static AsyncMutex<HashMap<String, PageObservers>> {
     REGISTRY.get_or_init(|| AsyncMutex::new(HashMap::new()))
 }
 
-/// Active `Runtime.enable` + `Network.enable` sur la page et démarre les
-/// tâches de fond qui accumulent les messages console et requêtes réseau dans
-/// des buffers dédiés (dédupliqués, capacité bornée). Idempotent : n'active
-/// qu'une fois par page (target_id), les appels suivants sont des no-ops.
-pub async fn ensure_observing(page: &Page) -> anyhow::Result<()> {
+/// Active `Runtime.enable` + `Network.enable` + `Page.enable` sur la page et
+/// démarre les tâches de fond qui accumulent les messages console, requêtes
+/// réseau et dialogs JS dans des buffers/journal dédiés (dédupliqués,
+/// capacité bornée pour console/réseau). Idempotent : n'active qu'une fois
+/// par page (target_id), les appels suivants sont des no-ops.
+pub async fn ensure_observing(page: &Page, project_key: &str) -> anyhow::Result<()> {
     let target = page.target_id().inner().to_string();
     {
         let reg = registry().lock().await;
@@ -42,10 +46,12 @@ pub async fn ensure_observing(page: &Page) -> anyhow::Result<()> {
 
     page.execute(RuntimeEnableParams::default()).await.ok();
     page.execute(NetworkEnableParams::default()).await.ok();
+    page.execute(PageEnableParams::default()).await.ok();
 
     spawn_console_listener(page, console_buf.clone()).await;
     spawn_exception_listener(page, console_buf.clone()).await;
     spawn_network_listeners(page, network_buf.clone()).await;
+    spawn_dialog_listener(page, project_key.to_string()).await;
     install_vitals_observer(page).await;
 
     let mut reg = registry().lock().await;
@@ -190,6 +196,37 @@ async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
                 buf.lock()
                     .await
                     .record_failure(&event.request_id.inner().to_string(), event.error_text.clone());
+            }
+        });
+    }
+}
+
+/// Sans ce listener, un `alert()`/`confirm()`/`prompt()`/`beforeunload` posé
+/// par la page cible bloque indéfiniment son thread principal en attendant
+/// une réponse que CDP seul ne peut jamais fournir (`Page.handleJavaScriptDialog`
+/// doit être appelé explicitement) — tout tool suivant sur cette page
+/// (navigate, click, snapshot...) resterait accroché sans aucun signal
+/// d'erreur exploitable pour l'agent, jusqu'à son propre timeout MCP. Chaque
+/// dialog est donc auto-accepté immédiatement (`accept()` pour alert/confirm
+/// équivaut à "OK" ; pour `beforeunload`, à "quitter la page" — le choix le
+/// moins bloquant dans les deux cas) et journalisé dans le ledger du projet
+/// pour rester visible a posteriori via `browser_report`, plutôt que de
+/// disparaître silencieusement.
+async fn spawn_dialog_listener(page: &Page, project_key: String) {
+    if let Ok(mut stream) = page.event_listener::<EventJavascriptDialogOpening>().await {
+        let page = page.clone();
+        tokio::spawn(async move {
+            while let Some(event) = stream.next().await {
+                let dialog_type = format!("{:?}", event.r#type).to_lowercase();
+                let message = event.message.clone();
+
+                let handled = page
+                    .execute(HandleJavaScriptDialogParams::builder().accept(true).build().unwrap())
+                    .await
+                    .is_ok();
+
+                let ledger = crate::ledger::ledger_for(&project_key).await;
+                ledger.lock().await.record_dialog(dialog_type, message, handled);
             }
         });
     }

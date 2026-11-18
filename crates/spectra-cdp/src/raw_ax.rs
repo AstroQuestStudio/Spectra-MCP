@@ -45,6 +45,10 @@ pub struct RawAxNode {
     /// `extract_state_flags`. Rendus sous forme `[disabled, required, ...]`
     /// juste après le rôle/nom dans le snapshot, uniquement quand présents.
     pub state_flags: Vec<&'static str>,
+    /// Valeur courante (champs de saisie, listes) ; vide sinon.
+    pub value: String,
+    /// Niveau de titre (h1..h6), 0 si non applicable.
+    pub level: u8,
 }
 
 pub fn parse_nodes(value: &serde_json::Value) -> Vec<RawAxNode> {
@@ -77,8 +81,21 @@ fn parse_node(n: &serde_json::Value) -> RawAxNode {
         .to_string();
     let backend_dom_node_id = n.get("backendDOMNodeId").and_then(|v| v.as_i64());
     let state_flags = extract_state_flags(n);
+    let value = match n.get("value").and_then(|r| r.get("value")) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(x)) => x.to_string(),
+        _ => String::new(),
+    };
+    let level = n
+        .get("properties")
+        .and_then(|p| p.as_array())
+        .and_then(|props| {
+            props.iter().find(|p| p.get("name").and_then(|v| v.as_str()) == Some("level"))
+        })
+        .and_then(|p| p.get("value").and_then(|v| v.get("value")).and_then(|v| v.as_u64()))
+        .unwrap_or(0) as u8;
 
-    RawAxNode { node_id, parent_id, child_ids, ignored, role, name, backend_dom_node_id, state_flags }
+    RawAxNode { node_id, parent_id, child_ids, ignored, role, name, backend_dom_node_id, state_flags, value, level }
 }
 
 /// Lit `AXNode.properties` (tableau de `{name, value: {type, value}}`) et n'en

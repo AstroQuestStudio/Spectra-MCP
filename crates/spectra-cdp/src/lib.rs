@@ -1,6 +1,8 @@
 pub mod actions;
+pub mod audit;
 pub mod console;
 pub mod launcher;
+pub mod lens;
 pub mod ledger;
 pub mod network;
 pub mod observers;
@@ -9,11 +11,13 @@ pub mod raw_ax;
 pub mod refs;
 pub mod session;
 pub mod snapshot;
+pub mod source;
+pub mod visual;
 
 use anyhow::{bail, Result};
 use chromiumoxide::page::Page;
 
-pub use launcher::{launch_or_attach, LaunchMode, LaunchOutcome};
+pub use launcher::{launch_or_attach, launch_or_attach_ex, LaunchMode, LaunchOutcome};
 pub use session::BrowserSession;
 pub use snapshot::{Snapshot, SnapshotNode};
 
