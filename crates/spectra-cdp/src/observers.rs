@@ -1,14 +1,17 @@
-use crate::console::{self, SharedConsoleBuffer};
+use crate::console::{self, EntryExtra, EntryKind, SharedConsoleBuffer, StackFrame};
 use crate::network::{self, SharedNetworkBuffer};
+use chromiumoxide::cdp::browser_protocol::fetch::{
+    ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
+};
 use chromiumoxide::cdp::browser_protocol::network::{
-    EnableParams as NetworkEnableParams, EventLoadingFailed, EventRequestWillBeSent,
-    EventResponseReceived,
+    EnableParams as NetworkEnableParams, ErrorReason, EventLoadingFailed, EventRequestWillBeSent, EventResponseReceived,
+    EventWebSocketFrameReceived, ResourceType,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    EnableParams as PageEnableParams, EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
+    EnableParams as PageEnableParams, EventJavascriptDialogClosed, EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
-    EnableParams as RuntimeEnableParams, EventConsoleApiCalled, EventExceptionThrown,
+    CallFrame, EnableParams as RuntimeEnableParams, EventConsoleApiCalled, EventExceptionThrown, StackTrace,
 };
 use chromiumoxide::page::Page;
 use futures::StreamExt;
@@ -25,6 +28,19 @@ static REGISTRY: OnceLock<AsyncMutex<HashMap<String, PageObservers>>> = OnceLock
 
 fn registry() -> &'static AsyncMutex<HashMap<String, PageObservers>> {
     REGISTRY.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+/// Oublie les journaux d'une page fermée (les tâches d'écoute s'arrêtent d'elles-mêmes : leur flux se ferme
+/// avec la cible Chrome).
+pub async fn forget(target: &str) {
+    registry().lock().await.remove(target);
+    if let Ok(mut b) = blocked_registry().lock() {
+        b.remove(target);
+    }
+}
+
+pub async fn tracked_pages() -> usize {
+    registry().lock().await.len()
 }
 
 /// Active `Runtime.enable` + `Network.enable` + `Page.enable` sur la page et
@@ -44,6 +60,8 @@ pub async fn ensure_observing(page: &Page, project_key: &str) -> anyhow::Result<
     let console_buf = console::new_shared();
     let network_buf = network::new_shared();
 
+    // Le garde réseau passe AVANT tout : aucune navigation ne doit partir sans lui.
+    spawn_net_guard(page).await;
     page.execute(RuntimeEnableParams::default()).await.ok();
     page.execute(NetworkEnableParams::default()).await.ok();
     page.execute(PageEnableParams::default()).await.ok();
@@ -51,6 +69,7 @@ pub async fn ensure_observing(page: &Page, project_key: &str) -> anyhow::Result<
     spawn_console_listener(page, console_buf.clone()).await;
     spawn_exception_listener(page, console_buf.clone()).await;
     spawn_network_listeners(page, network_buf.clone()).await;
+    spawn_hmr_listener(page).await;
     spawn_dialog_listener(page, project_key.to_string()).await;
     install_vitals_observer(page).await;
 
@@ -69,12 +88,26 @@ pub async fn network_buffer_for(page: &Page) -> Option<SharedNetworkBuffer> {
     registry().lock().await.get(&target).map(|o| o.network.clone())
 }
 
+fn frames_of(st: &StackTrace) -> Vec<StackFrame> {
+    st.call_frames.iter().take(console::MAX_FRAMES).map(frame_of).collect()
+}
+
+/// CDP donne des numéros à base 0 : le format Spectra est à base 1 (voir `StackFrame`).
+fn frame_of(f: &CallFrame) -> StackFrame {
+    StackFrame {
+        function: f.function_name.clone(),
+        url: f.url.clone(),
+        line: (f.line_number.max(0) as u32).saturating_add(1),
+        column: (f.column_number.max(0) as u32).saturating_add(1),
+    }
+}
+
 async fn spawn_console_listener(page: &Page, buf: SharedConsoleBuffer) {
     if let Ok(mut stream) = page.event_listener::<EventConsoleApiCalled>().await {
         tokio::spawn(async move {
             while let Some(event) = stream.next().await {
                 let kind = format!("{:?}", event.r#type).to_lowercase();
-                let text = event
+                let raw = event
                     .args
                     .iter()
                     .filter_map(|a| {
@@ -85,7 +118,15 @@ async fn spawn_console_listener(page: &Page, buf: SharedConsoleBuffer) {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                buf.lock().await.push(&kind, text);
+                // `console.error(err)` : la pile utile est celle de l'erreur (dans sa description), sinon le point d'appel
+                let mut frames = console::parse_stack_text(&raw);
+                let text = if frames.is_empty() { raw } else { console::message_without_stack(&raw) };
+                if frames.is_empty() {
+                    if let Some(st) = event.stack_trace.as_ref() {
+                        frames = frames_of(st);
+                    }
+                }
+                buf.lock().await.push_with(&kind, text, EntryExtra { kind: Some(EntryKind::Console), stack: frames });
             }
         });
     }
@@ -94,25 +135,38 @@ async fn spawn_console_listener(page: &Page, buf: SharedConsoleBuffer) {
 /// Capture les exceptions JS non catchées et rejections de promesses non
 /// gérées (CDP les signale toutes deux via `Runtime.exceptionThrown`, sans
 /// distinction d'événement — le texte contient "Uncaught (in promise)" pour
-/// le second cas). Poussées dans le même buffer console au niveau "error",
-/// avec la localisation (fichier:ligne:colonne) pour rester actionnable sans
-/// tool dédié ni changement de format de retour pour l'agent.
+/// le second cas). Poussées dans le même buffer console au niveau "error", avec leur PILE structurée
+/// (fonction, url, ligne, colonne) : c'est ce que `cortex trace` relie au code source.
 async fn spawn_exception_listener(page: &Page, buf: SharedConsoleBuffer) {
     if let Ok(mut stream) = page.event_listener::<EventExceptionThrown>().await {
         tokio::spawn(async move {
             while let Some(event) = stream.next().await {
                 let details = &event.exception_details;
-                let message = details
-                    .exception
-                    .as_ref()
-                    .and_then(|e| e.description.clone())
-                    .unwrap_or_else(|| details.text.clone());
-                let location = details
-                    .url
-                    .as_ref()
-                    .map(|u| format!(" ({u}:{}:{})", details.line_number, details.column_number))
-                    .unwrap_or_default();
-                buf.lock().await.push("error", format!("{message}{location}"));
+                let desc = details.exception.as_ref().and_then(|e| e.description.clone());
+                let promise = details.text.contains("(in promise)");
+                let message = match &desc {
+                    Some(d) => console::message_without_stack(d),
+                    None => details.text.clone(),
+                };
+                let message = if promise && !message.contains("(in promise)") { format!("{} {message}", details.text) } else { message };
+                let mut frames: Vec<StackFrame> = details.stack_trace.as_ref().map(frames_of).unwrap_or_default();
+                if frames.is_empty() {
+                    if let Some(d) = &desc {
+                        frames = console::parse_stack_text(d);
+                    }
+                }
+                if frames.is_empty() {
+                    if let Some(u) = details.url.as_ref() {
+                        frames.push(StackFrame {
+                            function: String::new(),
+                            url: u.clone(),
+                            line: (details.line_number.max(0) as u32).saturating_add(1),
+                            column: (details.column_number.max(0) as u32).saturating_add(1),
+                        });
+                    }
+                }
+                let kind = if promise { EntryKind::UnhandledRejection } else { EntryKind::Exception };
+                buf.lock().await.push_with("error", message, EntryExtra { kind: Some(kind), stack: frames });
             }
         });
     }
@@ -173,6 +227,7 @@ async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
                     event.request.method.clone(),
                     long_lived,
                     event.request.headers.inner().clone(),
+                    event.r#type.as_ref().map(|t| format!("{t:?}")),
                 );
             }
         });
@@ -186,6 +241,7 @@ async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
                     event.response.status as u16,
                     event.response.status_text.clone(),
                     event.response.headers.inner().clone(),
+                    Some(event.response.mime_type.clone()),
                 );
             }
         });
@@ -201,32 +257,152 @@ async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
     }
 }
 
-/// Sans ce listener, un `alert()`/`confirm()`/`prompt()`/`beforeunload` posé
-/// par la page cible bloque indéfiniment son thread principal en attendant
-/// une réponse que CDP seul ne peut jamais fournir (`Page.handleJavaScriptDialog`
-/// doit être appelé explicitement) — tout tool suivant sur cette page
-/// (navigate, click, snapshot...) resterait accroché sans aucun signal
-/// d'erreur exploitable pour l'agent, jusqu'à son propre timeout MCP. Chaque
-/// dialog est donc auto-accepté immédiatement (`accept()` pour alert/confirm
-/// équivaut à "OK" ; pour `beforeunload`, à "quitter la page" — le choix le
-/// moins bloquant dans les deux cas) et journalisé dans le ledger du projet
-/// pour rester visible a posteriori via `browser_report`, plutôt que de
-/// disparaître silencieusement.
+/// Trames WebSocket du serveur de développement (Vite, webpack) : voir hmr.rs.
+async fn spawn_hmr_listener(page: &Page) {
+    let target = page.target_id().inner().to_string();
+    let buf = crate::hmr::buffer_for(&target);
+    if let Ok(mut stream) = page.event_listener::<EventWebSocketFrameReceived>().await {
+        tokio::spawn(async move {
+            while let Some(event) = stream.next().await {
+                let payload = &event.response.payload_data;
+                if let Some(ev) = crate::hmr::parse_frame(payload, console::now_ms()) {
+                    if let Ok(mut b) = buf.lock() {
+                        b.push(ev);
+                    }
+                } else if crate::hmr::is_hello(payload) {
+                    if let Ok(mut b) = buf.lock() {
+                        b.mark_socket();
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Dialogues JavaScript : jamais acceptés d'office (voir dialogs.rs).
+/// - `alert` : fermé aussitôt (un seul bouton, sans effet), journalisé ;
+/// - `confirm` / `prompt` / `beforeunload` : laissés EN ATTENTE, remontés à l'agent (`browser_dialog`),
+///   refusés (dismiss) après `SPECTRA_DIALOG_TIMEOUT_S` s sans réponse.
 async fn spawn_dialog_listener(page: &Page, project_key: String) {
+    let target = page.target_id().inner().to_string();
     if let Ok(mut stream) = page.event_listener::<EventJavascriptDialogOpening>().await {
+        let page = page.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            while let Some(event) = stream.next().await {
+                let kind = format!("{:?}", event.r#type).to_lowercase();
+                let message = event.message.clone();
+                let ledger = crate::ledger::ledger_for(&project_key).await;
+                if kind == "alert" {
+                    let _ = page.execute(HandleJavaScriptDialogParams::builder().accept(true).build().unwrap()).await;
+                    crate::dialogs::record(&target, &kind, &message, "accepted_auto");
+                    ledger.lock().await.record_dialog(kind, message, "accepted_auto");
+                    continue;
+                }
+                let ts = console::now_ms();
+                crate::dialogs::set_pending(
+                    &target,
+                    crate::dialogs::PendingDialog { kind: kind.clone(), message: message.clone(), default_prompt: event.default_prompt.clone(), url: event.url.clone(), ts },
+                );
+                ledger.lock().await.record_dialog(kind.clone(), message.clone(), "pending");
+                // refus automatique si personne ne répond
+                let (page2, target2, project2) = (page.clone(), target.clone(), project_key.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(crate::dialogs::timeout_s())).await;
+                    if crate::dialogs::pending(&target2).is_some_and(|d| d.ts == ts) {
+                        let _ = page2.execute(HandleJavaScriptDialogParams::builder().accept(false).build().unwrap()).await;
+                        crate::dialogs::record(&target2, &kind, &message, "dismissed_timeout");
+                        crate::ledger::ledger_for(&project2).await.lock().await.record_dialog(kind, message, "dismissed_timeout");
+                    }
+                });
+            }
+        });
+    }
+    // Fermeture décidée ailleurs (l'utilisateur, la page, une navigation) : on libère la page.
+    if let Ok(mut stream) = page.event_listener::<EventJavascriptDialogClosed>().await {
+        tokio::spawn(async move {
+            while let Some(_event) = stream.next().await {
+                if let Some(d) = crate::dialogs::pending(&target) {
+                    crate::dialogs::record(&target, &d.kind, &d.message, "closed_by_page");
+                }
+            }
+        });
+    }
+}
+
+// ─────────────────────────── garde réseau côté Chrome ───────────────────────────
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BlockedRequest {
+    pub url: String,
+    pub reason: String,
+    pub ts: u64,
+}
+
+fn blocked_registry() -> &'static std::sync::Mutex<HashMap<String, Vec<BlockedRequest>>> {
+    static R: OnceLock<std::sync::Mutex<HashMap<String, Vec<BlockedRequest>>>> = OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Requêtes refusées par le garde sur cette page depuis `since_ts` (ms).
+pub fn blocked_since(target: &str, since_ts: u64) -> Vec<BlockedRequest> {
+    blocked_registry().lock().ok().and_then(|m| m.get(target).map(|v| v.iter().filter(|b| b.ts >= since_ts).cloned().collect())).unwrap_or_default()
+}
+
+fn record_blocked(target: &str, url: &str, reason: &str) {
+    if let Ok(mut m) = blocked_registry().lock() {
+        let v = m.entry(target.to_string()).or_default();
+        if v.len() >= 30 {
+            v.remove(0);
+        }
+        v.push(BlockedRequest { url: url.chars().take(300).collect(), reason: reason.to_string(), ts: console::now_ms() });
+    }
+}
+
+/// Schémas de contenu local (jamais le réseau) laissés passer par le garde pour les sous-ressources.
+fn is_local_content(url: &str) -> bool {
+    let u = url.trim_start().to_ascii_lowercase();
+    u.starts_with("data:") || u.starts_with("blob:") || u.starts_with("about:") || u.starts_with("filesystem:")
+}
+
+/// Intercepte côté Chrome (`Fetch.requestPaused`) les requêtes de document — navigations, redirections à
+/// CHAQUE saut, iframes — (mode `documents`, défaut) ou toutes les requêtes (mode `all`) et refuse celles
+/// que la politique réseau interdit. Sans cela, Chrome contournerait tout contrôle fait avant `goto`.
+async fn spawn_net_guard(page: &Page) {
+    use crate::netpolicy::{global, guard_mode, GuardMode};
+    let mode = guard_mode();
+    let policy = global();
+    if mode == GuardMode::Off || policy.is_off() {
+        return;
+    }
+    let pattern = RequestPattern {
+        url_pattern: Some("*".to_string()),
+        resource_type: if mode == GuardMode::Documents { Some(ResourceType::Document) } else { None },
+        request_stage: None,
+    };
+    if page.execute(FetchEnableParams { patterns: Some(vec![pattern]), handle_auth_requests: None }).await.is_err() {
+        return;
+    }
+    let target = page.target_id().inner().to_string();
+    if let Ok(mut stream) = page.event_listener::<EventRequestPaused>().await {
         let page = page.clone();
         tokio::spawn(async move {
             while let Some(event) = stream.next().await {
-                let dialog_type = format!("{:?}", event.r#type).to_lowercase();
-                let message = event.message.clone();
-
-                let handled = page
-                    .execute(HandleJavaScriptDialogParams::builder().accept(true).build().unwrap())
-                    .await
-                    .is_ok();
-
-                let ledger = crate::ledger::ledger_for(&project_key).await;
-                ledger.lock().await.record_dialog(dialog_type, message, handled);
+                let (page, target) = (page.clone(), target.clone());
+                // une tâche par requête : une résolution DNS lente ne doit pas figer les autres
+                tokio::spawn(async move {
+                    let url = event.request.url.clone();
+                    let verdict = if is_local_content(&url) { Ok(()) } else { global().check(&url).await };
+                    match verdict {
+                        Ok(()) => {
+                            let _ = page.execute(ContinueRequestParams::new(event.request_id.clone())).await;
+                        }
+                        Err(reason) => {
+                            record_blocked(&target, &url, &reason);
+                            let _ = page.execute(FailRequestParams::new(event.request_id.clone(), ErrorReason::AccessDenied)).await;
+                        }
+                    }
+                });
             }
         });
     }

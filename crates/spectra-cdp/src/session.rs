@@ -49,6 +49,51 @@ pub struct BrowserSession {
     last_use: std::sync::Mutex<HashMap<String, u64>>,
     /// Onglets mis en veille (cycle de vie « frozen ») : plus de timers ni de rendu, donc ~0 % de processeur.
     frozen: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Sessions d'agent (voir `AgentSlot`) : agent_id → onglets attitrés, contexte isolé, dernière activité.
+    agents: Mutex<HashMap<String, AgentSlot>>,
+    /// Onglets créés par Spectra lui-même (jamais ceux de l'utilisateur) : seuls fermables d'office.
+    opened: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// Espace d'un agent dans un Chrome partagé : ses onglets (et seulement eux), son onglet actif à lui,
+/// éventuellement un contexte de navigation isolé (cookies et stockage séparés de tous les autres).
+/// Un agent n'agit jamais sur l'onglet actif d'un autre agent ni sur ceux de l'utilisateur.
+#[derive(Debug, Default)]
+pub struct AgentSlot {
+    pub pages: std::collections::HashSet<String>,
+    pub active: Option<String>,
+    pub ctx: Option<chromiumoxide::cdp::browser_protocol::browser::BrowserContextId>,
+    pub created_ms: u64,
+    pub last_activity_ms: u64,
+}
+
+/// Résumé d'une session d'agent (diagnostic, `browser_sessions list`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AgentSummary {
+    pub session: String,
+    pub tabs: usize,
+    pub isolated: bool,
+    pub idle_s: u64,
+}
+
+/// Libère tout ce que Spectra garde pour une page (journaux console/réseau, refs, dernier rendu, dialogues,
+/// journal HMR) : à appeler dès qu'un onglet disparaît, sinon ces registres globaux grossissent sans fin.
+pub async fn release_page_state(target: &str) {
+    crate::observers::forget(target).await;
+    crate::snapshot::release_target(target).await;
+    crate::dialogs::forget(target);
+    crate::hmr::forget(target);
+}
+
+/// Compteurs des registres par page (preuve de non-fuite dans les tests et `browser_sessions list`).
+pub async fn tracked_counts() -> serde_json::Value {
+    serde_json::json!({
+        "observers": crate::observers::tracked_pages().await,
+        "refs": crate::refs::tracked_pages().await,
+        "snapshots": crate::snapshot::tracked_pages().await,
+        "dialogs": crate::dialogs::tracked_pages(),
+        "hmr": crate::hmr::tracked_pages(),
+    })
 }
 
 const HELPER_JS: &str = include_str!("helper.js");
@@ -186,6 +231,8 @@ impl BrowserSession {
             owner_cache: std::sync::Mutex::new(HashMap::new()),
             last_use: std::sync::Mutex::new(HashMap::new()),
             frozen: std::sync::Mutex::new(std::collections::HashSet::new()),
+            agents: Mutex::new(HashMap::new()),
+            opened: std::sync::Mutex::new(std::collections::HashSet::new()),
         }))
     }
 
@@ -225,13 +272,17 @@ impl BrowserSession {
         }
         use chromiumoxide::cdp::browser_protocol::page::{SetWebLifecycleStateParams, SetWebLifecycleStateState};
         let now = now_ms();
-        let active = self.active_page_id.lock().await.clone();
+        // jamais l'onglet actif de personne : celui de la session principale ni ceux des agents
+        let mut active: std::collections::HashSet<String> = self.active_page_id.lock().await.iter().cloned().collect();
+        for slot in self.agents.lock().await.values() {
+            active.extend(slot.active.iter().cloned());
+        }
         let candidates: Vec<(String, Page)> = {
             let pages = self.pages.lock().await;
             let last = self.last_use.lock().map(|m| m.clone()).unwrap_or_default();
             pages
                 .iter()
-                .filter(|(id, _)| Some(id.as_str()) != active.as_deref() && !self.is_frozen(id))
+                .filter(|(id, _)| !active.contains(id.as_str()) && !self.is_frozen(id))
                 .filter(|(id, _)| now.saturating_sub(last.get(*id).copied().unwrap_or(0)) >= after)
                 .map(|(id, p)| (id.clone(), p.clone()))
                 .collect()
@@ -265,10 +316,59 @@ impl BrowserSession {
         });
     }
 
-    /// Ferme tous les onglets de cette session sauf l'actif (et ceux des autres agents). Retourne le nombre fermé.
+    /// Onglets dans le périmètre de `agent` : les siens, ou (session principale, `None`) ceux qu'aucun agent ne possède.
+    async fn scope_ids(&self, agent: Option<&str>) -> Vec<String> {
+        let slots = self.agents.lock().await;
+        let all: Vec<String> = self.pages.lock().await.keys().cloned().collect();
+        match agent {
+            Some(a) => slots.get(a).map(|s| s.pages.iter().cloned().collect()).unwrap_or_default(),
+            None => all.into_iter().filter(|id| !slots.values().any(|s| s.pages.contains(id))).collect(),
+        }
+    }
+
+    /// Propriétaire (agent) d'un onglet, `None` = session principale.
+    pub async fn owner_of(&self, id: &str) -> Option<String> {
+        self.agents.lock().await.iter().find(|(_, s)| s.pages.contains(id)).map(|(k, _)| k.clone())
+    }
+
+    /// Onglet actif du périmètre.
+    async fn active_of(&self, agent: Option<&str>) -> Option<String> {
+        match agent {
+            Some(a) => self.agents.lock().await.get(a).and_then(|s| s.active.clone()),
+            None => self.active_page_id.lock().await.clone(),
+        }
+    }
+
+    async fn set_active_of(&self, agent: Option<&str>, id: Option<String>) {
+        match agent {
+            Some(a) => {
+                if let Some(s) = self.agents.lock().await.get_mut(a) {
+                    s.active = id;
+                }
+            }
+            None => *self.active_page_id.lock().await = id,
+        }
+    }
+
+    fn mark_opened(&self, id: &str) {
+        if let Ok(mut o) = self.opened.lock() {
+            o.insert(id.to_string());
+        }
+    }
+
+    fn was_opened_by_us(&self, id: &str) -> bool {
+        self.opened.lock().map(|o| o.contains(id)).unwrap_or(false)
+    }
+
+    /// Ferme les onglets que SPECTRA a ouverts dans ce périmètre, sauf l'actif. Jamais ceux de l'utilisateur,
+    /// jamais ceux d'un autre agent. Retourne le nombre fermé.
     pub async fn clean_tabs(&self) -> usize {
-        let active = self.active_page_id.lock().await.clone();
-        let ids: Vec<String> = self.pages.lock().await.keys().filter(|k| Some(k.as_str()) != active.as_deref()).cloned().collect();
+        self.clean_tabs_for(None).await
+    }
+
+    pub async fn clean_tabs_for(&self, agent: Option<&str>) -> usize {
+        let active = self.active_of(agent).await;
+        let ids: Vec<String> = self.scope_ids(agent).await.into_iter().filter(|k| Some(k.as_str()) != active.as_deref() && self.was_opened_by_us(k)).collect();
         let mut n = 0;
         for id in ids {
             if self.close_page(&id).await.is_ok() {
@@ -278,19 +378,22 @@ impl BrowserSession {
         n
     }
 
-    /// Respecte le plafond d'onglets : ferme les plus anciens inactifs (jamais l'actif ni `keep`).
-    async fn enforce_tab_cap(&self, keep: &str) {
+    /// Respecte le plafond d'onglets du périmètre : ferme les plus anciens inactifs OUVERTS PAR SPECTRA
+    /// (jamais l'actif, ni `keep`, ni un onglet de l'utilisateur).
+    async fn enforce_tab_cap(&self, keep: &str, agent: Option<&str>) {
         let cap = max_tabs();
-        let active = self.active_page_id.lock().await.clone();
-        let mut ids: Vec<(u64, String)> = {
-            let pages = self.pages.lock().await;
-            let last = self.last_use.lock().map(|m| m.clone()).unwrap_or_default();
-            pages.keys().filter(|k| k.as_str() != keep && Some(k.as_str()) != active.as_deref()).map(|k| (last.get(k).copied().unwrap_or(0), k.clone())).collect()
-        };
-        let total = ids.len() + 1 + usize::from(active.as_deref().is_some_and(|a| a != keep));
+        let active = self.active_of(agent).await;
+        let scope = self.scope_ids(agent).await;
+        let last = self.last_use.lock().map(|m| m.clone()).unwrap_or_default();
+        let total = scope.len();
         if total <= cap {
             return;
         }
+        let mut ids: Vec<(u64, String)> = scope
+            .into_iter()
+            .filter(|k| k.as_str() != keep && Some(k.as_str()) != active.as_deref() && self.was_opened_by_us(k))
+            .map(|k| (last.get(&k).copied().unwrap_or(0), k))
+            .collect();
         ids.sort();
         for (_, id) in ids.into_iter().take(total - cap) {
             let _ = self.close_page(&id).await;
@@ -318,17 +421,15 @@ impl BrowserSession {
         &self.ws_url
     }
 
-    /// Retourne l'id de la page active, en créant/adoptant le premier onglet si besoin.
+    /// Retourne l'id de la page active de la SESSION PRINCIPALE (celle qui n'a pas d'`agent_id`), en
+    /// créant/adoptant le premier onglet si besoin. Les onglets des agents n'en font jamais partie.
     ///
     /// Quand ce process vient de spawn Chrome (`owns_process`), l'onglet natif
     /// "New Tab" que Chrome ouvre toujours lui-même au démarrage n'est pas
     /// forcément déjà visible via `driver.pages()` au moment du tout premier
     /// appel : son évènement CDP `Target.targetCreated` est traité de façon
-    /// asynchrone par le handler, et peut ne pas encore être passé juste après
-    /// `Browser::launch()`. Sans ce retry, on concluait à tort qu'aucune page
-    /// n'existait et on en spawnait une seconde (`new_page`) — d'où les deux
-    /// onglets observés en usage réel (un "New Tab" vide + un onglet Spectra),
-    /// alors qu'un seul onglet par navigateur suffit et coûte moins cher.
+    /// asynchrone par le handler. Sans ce retry, on concluait à tort qu'aucune
+    /// page n'existait et on en spawnait une seconde (`new_page`).
     pub async fn ensure_active_page(&self) -> Result<String> {
         {
             let active = self.active_page_id.lock().await;
@@ -348,20 +449,30 @@ impl BrowserSession {
                 }
             }
         }
-        let free = existing_pages.into_iter().find(|p| self.foreign_owner_of(p).is_none());
-        let page = if let Some(p) = free {
-            p
+        let agent_pages: std::collections::HashSet<String> = self.agents.lock().await.values().flat_map(|s| s.pages.iter().cloned()).collect();
+        let free = existing_pages
+            .into_iter()
+            .find(|p| self.foreign_owner_of(p).is_none() && !agent_pages.contains(&format!("p{}", p.target_id().inner())));
+        let (page, created) = if let Some(p) = free {
+            (p, false)
         } else {
             // tous les onglets existants sont à d'autres agents : on ouvre le nôtre
-            driver.new_page("about:blank").await?
+            (driver.new_page("about:blank").await?, true)
         };
         drop(driver);
-        launcher::claim_tab(&self.profile_dir, &page.target_id().inner().to_string());
+        let target = page.target_id().inner().to_string();
+        launcher::claim_tab(&self.profile_dir, &target);
+        if created {
+            launcher::mark_created(&self.profile_dir, &target);
+        }
 
         crate::observers::ensure_observing(&page, &self.project_key).await.ok();
         install_helper(&page).await;
 
         let id = format!("p{}", page.target_id().inner());
+        if created {
+            self.mark_opened(&id);
+        }
         let mut pages = self.pages.lock().await;
         pages.insert(id.clone(), page);
         drop(pages);
@@ -381,48 +492,168 @@ impl BrowserSession {
         self.pages.lock().await.keys().cloned().collect()
     }
 
-    /// Ouvre un nouvel onglet et le rend actif — jusqu'ici jamais réellement
-    /// implémenté malgré `browser_tabs(action="new")` documenté comme
-    /// fonctionnel: le tool ignorait silencieusement `action` et retournait
-    /// toujours juste la liste des pages existantes.
+    /// Ouvre un nouvel onglet de la session principale et le rend actif.
     pub async fn new_page(&self, url: &str) -> Result<String> {
         self.new_page_ex(url, false, false).await
     }
 
+    /// Onglet actif de la session principale.
     pub async fn active_page(&self) -> Option<String> {
         self.active_page_id.lock().await.clone()
     }
 
-    /// Ouvre un onglet. `isolated` : dans un contexte de navigation séparé (cookies,
-    /// stockage et sessions distincts : simuler un second utilisateur) tout en restant
-    /// dans le MÊME Chrome. L'onglet est loué à ce process.
-    /// `background` : ne vole ni le focus ni l'onglet affiché (recettes en parallèle).
+    /// Ouvre un onglet de la session principale. `isolated` : dans un contexte de navigation séparé
+    /// (cookies, stockage et sessions distincts : simuler un second utilisateur) tout en restant dans le
+    /// MÊME Chrome. L'onglet est loué à ce process. `background` : ne vole ni le focus ni l'onglet affiché
+    /// (recettes en parallèle).
     pub async fn new_page_ex(&self, url: &str, isolated: bool, background: bool) -> Result<String> {
+        self.new_page_in(None, url, isolated, background, !background).await
+    }
+
+    // ───────────────────────── sessions d'agent ─────────────────────────
+
+    /// Crée (ou retrouve) l'espace d'un agent. `isolated` : un contexte de navigation à lui, partagé par
+    /// tous SES onglets et par aucun autre (cookies et stockage séparés). Sans effet si déjà créé.
+    pub async fn begin_agent(&self, agent: &str, isolated: bool) -> Result<()> {
+        {
+            let slots = self.agents.lock().await;
+            if let Some(s) = slots.get(agent) {
+                if s.ctx.is_some() || !isolated {
+                    return Ok(());
+                }
+            }
+        }
+        let ctx = if isolated {
+            use chromiumoxide::cdp::browser_protocol::target::CreateBrowserContextParams;
+            let driver = self.driver.lock().await;
+            Some(driver.create_browser_context(CreateBrowserContextParams::default()).await?)
+        } else {
+            None
+        };
+        let mut slots = self.agents.lock().await;
+        let now = now_ms();
+        let slot = slots.entry(agent.to_string()).or_insert_with(|| AgentSlot { created_ms: now, last_activity_ms: now, ..Default::default() });
+        if slot.ctx.is_none() {
+            slot.ctx = ctx;
+        }
+        Ok(())
+    }
+
+    async fn touch_agent(&self, agent: &str) {
+        if let Some(s) = self.agents.lock().await.get_mut(agent) {
+            s.last_activity_ms = now_ms();
+        }
+    }
+
+    pub async fn has_agent(&self, agent: &str) -> bool {
+        self.agents.lock().await.contains_key(agent)
+    }
+
+    /// Sessions d'agent de ce Chrome (diagnostic).
+    pub async fn agent_summaries(&self) -> Vec<AgentSummary> {
+        let now = now_ms();
+        let mut v: Vec<AgentSummary> = self
+            .agents
+            .lock()
+            .await
+            .iter()
+            .map(|(k, s)| AgentSummary { session: k.clone(), tabs: s.pages.len(), isolated: s.ctx.is_some(), idle_s: now.saturating_sub(s.last_activity_ms) / 1000 })
+            .collect();
+        v.sort_by(|a, b| a.session.cmp(&b.session));
+        v
+    }
+
+    /// Agents inactifs depuis au moins `idle_ms` millisecondes.
+    pub async fn idle_agents(&self, idle_ms: u64) -> Vec<String> {
+        let now = now_ms();
+        self.agents.lock().await.iter().filter(|(_, s)| now.saturating_sub(s.last_activity_ms) >= idle_ms).map(|(k, _)| k.clone()).collect()
+    }
+
+    /// Ferme la session d'un agent : ses onglets, son contexte isolé, ses journaux. Les onglets de
+    /// l'utilisateur et des autres agents ne sont jamais touchés. Retourne le nombre d'onglets fermés.
+    pub async fn end_agent(&self, agent: &str) -> Result<usize> {
+        let ids: Vec<String> = {
+            let slots = self.agents.lock().await;
+            let Some(s) = slots.get(agent) else { anyhow::bail!("session inconnue: {agent}") };
+            s.pages.iter().cloned().collect()
+        };
+        let mut n = 0;
+        for id in ids {
+            if self.close_page(&id).await.is_ok() {
+                n += 1;
+            }
+        }
+        let slot = self.agents.lock().await.remove(agent);
+        if let Some(ctx) = slot.and_then(|s| s.ctx) {
+            let driver = self.driver.lock().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), driver.dispose_browser_context(ctx)).await;
+        }
+        Ok(n)
+    }
+
+    /// Ferme les onglets que Spectra avait ouverts pour un process aujourd'hui disparu (agent planté ou
+    /// tué). Les onglets de l'utilisateur n'ont jamais été « ouverts par Spectra » : ils sont épargnés.
+    pub async fn sweep_orphans(&self) -> usize {
+        let dead = {
+            let Ok(mut cache) = self.owner_cache.lock() else { return 0 };
+            launcher::dead_created_tabs(&self.profile_dir, &mut cache)
+        };
+        if dead.is_empty() {
+            return 0;
+        }
+        let pages: Vec<Page> = {
+            let d = self.driver.lock().await;
+            d.pages().await.unwrap_or_default()
+        };
+        let mut n = 0;
+        for p in pages {
+            let target = p.target_id().inner().to_string();
+            if dead.contains(&target) {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), p.close()).await;
+                release_page_state(&target).await;
+                n += 1;
+            }
+        }
+        launcher::drop_tab_entries(&self.profile_dir, &dead);
+        n
+    }
+
+    /// Ouvre un onglet dans le périmètre de `agent` (`None` = session principale).
+    /// `make_active` : devient l'onglet actif de ce périmètre.
+    pub async fn new_page_in(&self, agent: Option<&str>, url: &str, isolated: bool, background: bool, make_active: bool) -> Result<String> {
+        let agent_ctx = match agent {
+            Some(a) => {
+                self.begin_agent(a, false).await?;
+                self.agents.lock().await.get(a).and_then(|s| s.ctx.clone())
+            }
+            None => None,
+        };
         let mut ctx_id = None;
         let page = {
             let driver = self.driver.lock().await;
-            if isolated {
-                use chromiumoxide::cdp::browser_protocol::target::{CreateBrowserContextParams, CreateTargetParams};
+            use chromiumoxide::cdp::browser_protocol::target::{CreateBrowserContextParams, CreateTargetParams};
+            let mut params = CreateTargetParams::new(url);
+            if let Some(c) = agent_ctx {
+                params.browser_context_id = Some(c);
+                params.new_window = Some(true);
+            } else if isolated {
                 let ctx = driver.create_browser_context(CreateBrowserContextParams::default()).await?;
-                let mut params = CreateTargetParams::new(url);
                 params.browser_context_id = Some(ctx.clone());
                 params.new_window = Some(true);
                 ctx_id = Some(ctx);
-                driver.new_page(params).await?
-            } else {
-                use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
-                let mut params = CreateTargetParams::new(url);
-                if background {
-                    params.new_window = Some(true);
-                }
-                driver.new_page(params).await?
+            } else if background || agent.is_some() {
+                params.new_window = Some(true);
             }
+            driver.new_page(params).await?
         };
 
+        let target = page.target_id().inner().to_string();
+        // loué et marqué « ouvert par Spectra » AVANT tout le reste : un autre process ne peut pas l'adopter
+        launcher::claim_tab(&self.profile_dir, &target);
+        launcher::mark_created(&self.profile_dir, &target);
         crate::observers::ensure_observing(&page, &self.project_key).await.ok();
         install_helper(&page).await;
-        launcher::claim_tab(&self.profile_dir, &page.target_id().inner().to_string());
-        if background {
+        if background || agent.is_some() {
             park_window(&page).await;
         }
 
@@ -430,22 +661,29 @@ impl BrowserSession {
         if let Some(c) = ctx_id {
             self.contexts.lock().await.insert(id.clone(), c);
         }
+        self.mark_opened(&id);
         let mut pages = self.pages.lock().await;
         pages.insert(id.clone(), page);
         drop(pages);
         self.touch(&id);
 
-        // Les recettes en parallèle (background) ne prennent pas la place de l'onglet actif.
-        if !background {
+        if let Some(a) = agent {
+            if let Some(s) = self.agents.lock().await.get_mut(a) {
+                s.pages.insert(id.clone());
+                s.last_activity_ms = now_ms();
+                if make_active || s.active.is_none() {
+                    s.active = Some(id.clone());
+                }
+            }
+        } else if make_active {
             *self.active_page_id.lock().await = Some(id.clone());
         }
-        self.enforce_tab_cap(&id).await;
+        self.enforce_tab_cap(&id, agent).await;
         Ok(id)
     }
 
-    /// Ferme un onglet précis. Si c'était l'onglet actif, le prochain appel à
-    /// `ensure_active_page` en adoptera un autre parmi ceux restants (ou en
-    /// créera un si plus aucun n'existe).
+    /// Ferme un onglet précis. Si c'était l'onglet actif de son périmètre, le prochain appel en
+    /// adoptera un autre (ou en créera un).
     pub async fn close_page(&self, page_id: &str) -> Result<()> {
         let page = {
             let mut pages = self.pages.lock().await;
@@ -465,11 +703,21 @@ impl BrowserSession {
         }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), page.close()).await;
         launcher::release_tabs(&self.profile_dir, Some(&target));
+        launcher::drop_tab_entries(&self.profile_dir, std::slice::from_ref(&target));
+        release_page_state(&target).await;
+        if let Ok(mut o) = self.opened.lock() {
+            o.remove(page_id);
+        }
         if let Some(ctx) = self.contexts.lock().await.remove(page_id) {
             let driver = self.driver.lock().await;
             let _ = driver.dispose_browser_context(ctx).await;
         }
 
+        for slot in self.agents.lock().await.values_mut() {
+            if slot.pages.remove(page_id) && slot.active.as_deref() == Some(page_id) {
+                slot.active = slot.pages.iter().next().cloned();
+            }
+        }
         let mut active = self.active_page_id.lock().await;
         if active.as_deref() == Some(page_id) {
             *active = None;
@@ -477,9 +725,16 @@ impl BrowserSession {
         Ok(())
     }
 
-    /// Sélectionne un onglet existant comme onglet actif (celui utilisé par
-    /// défaut quand un tool omet `page_id`).
+    /// Sélectionne un onglet de la session principale comme onglet actif.
     pub async fn select_page(&self, page_id: &str) -> Result<()> {
+        self.select_page_for(None, page_id).await
+    }
+
+    /// Sélectionne un onglet DU PÉRIMÈTRE (celui de l'agent, ou de la session principale) comme actif.
+    pub async fn select_page_for(&self, agent: Option<&str>, page_id: &str) -> Result<()> {
+        if !self.scope_ids(agent).await.iter().any(|i| i == page_id) {
+            anyhow::bail!("page inconnue dans cette session: {page_id}");
+        }
         let pages = self.pages.lock().await;
         let Some(page) = pages.get(page_id).cloned() else {
             anyhow::bail!("page inconnue: {page_id}");
@@ -488,8 +743,37 @@ impl BrowserSession {
         self.unfreeze(page_id, &page).await;
         self.touch(page_id);
         page.bring_to_front().await.ok();
-        *self.active_page_id.lock().await = Some(page_id.to_string());
+        self.set_active_of(agent, Some(page_id.to_string())).await;
         Ok(())
+    }
+
+    /// Retire de nos tables des onglets qui n'existent plus dans Chrome (fermés par l'utilisateur, popups
+    /// refermées) et libère tout ce que Spectra gardait pour eux.
+    async fn drop_dead(&self, ids: Vec<String>) {
+        for id in ids {
+            if let Ok(mut f) = self.frozen.lock() {
+                f.remove(&id);
+            }
+            if let Ok(mut m) = self.last_use.lock() {
+                m.remove(&id);
+            }
+            if let Ok(mut o) = self.opened.lock() {
+                o.remove(&id);
+            }
+            if let Some(t) = id.strip_prefix('p') {
+                release_page_state(t).await;
+                launcher::drop_tab_entries(&self.profile_dir, &[t.to_string()]);
+            }
+            if let Some(ctx) = self.contexts.lock().await.remove(&id) {
+                let driver = self.driver.lock().await;
+                let _ = driver.dispose_browser_context(ctx).await;
+            }
+            for slot in self.agents.lock().await.values_mut() {
+                if slot.pages.remove(&id) && slot.active.as_deref() == Some(id.as_str()) {
+                    slot.active = slot.pages.iter().next().cloned();
+                }
+            }
+        }
     }
 
     /// Aligne la table des onglets sur Chrome (onglets ouverts par l'utilisateur,
@@ -507,9 +791,16 @@ impl BrowserSession {
         // un onglet désormais loué par un autre agent sort de notre table
         let stolen: Vec<String> = pages.iter().filter(|p| self.foreign_owner_of(p).is_some()).map(|p| format!("p{}", p.target_id().inner())).collect();
         let mut fresh = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
         {
             let mut map = self.pages.lock().await;
-            map.retain(|k, _| live.contains(k) && !stolen.contains(k));
+            map.retain(|k, _| {
+                let keep = live.contains(k) && !stolen.contains(k);
+                if !keep {
+                    gone.push(k.clone());
+                }
+                keep
+            });
             for p in pages {
                 let id = format!("p{}", p.target_id().inner());
                 if !map.contains_key(&id) && self.foreign_owner_of(&p).is_none() {
@@ -518,6 +809,7 @@ impl BrowserSession {
                 }
             }
         }
+        self.drop_dead(gone.into_iter().filter(|id| !live.contains(id)).collect()).await;
         for p in fresh {
             crate::observers::ensure_observing(&p, &self.project_key).await.ok();
             install_helper(&p).await;
@@ -531,9 +823,11 @@ impl BrowserSession {
     }
 
     /// Mode copilote : si l'utilisateur a changé d'onglet (un autre onglet est
-    /// visible/au focus alors que l'actif ne l'est pas), on le suit.
+    /// visible/au focus alors que l'actif ne l'est pas), on le suit. Réservé à la session
+    /// principale et à SES onglets : on ne « suit » jamais l'utilisateur sur l'onglet d'un agent.
     async fn follow_user_tab(&self) {
-        let map = self.pages.lock().await.clone();
+        let scope: std::collections::HashSet<String> = self.scope_ids(None).await.into_iter().collect();
+        let map: HashMap<String, Page> = self.pages.lock().await.iter().filter(|(k, _)| scope.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         if map.len() < 2 {
             return;
         }
@@ -570,10 +864,17 @@ impl BrowserSession {
         self.follow_user_tab().await;
     }
 
+    /// Onglets de la session principale.
     pub async fn describe_pages(&self) -> Vec<TabInfo> {
+        self.describe_pages_for(None).await
+    }
+
+    /// Onglets du périmètre de `agent` (jamais ceux d'un autre).
+    pub async fn describe_pages_for(&self, agent: Option<&str>) -> Vec<TabInfo> {
         self.sync_pages().await;
-        let map = self.pages.lock().await.clone();
-        let active = self.active_page_id.lock().await.clone();
+        let scope: std::collections::HashSet<String> = self.scope_ids(agent).await.into_iter().collect();
+        let map: HashMap<String, Page> = self.pages.lock().await.iter().filter(|(k, _)| scope.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let active = self.active_of(agent).await;
         let mut out = Vec::new();
         for (id, p) in map {
             let url = p.url().await.ok().flatten().unwrap_or_default();
@@ -606,20 +907,82 @@ impl BrowserSession {
         });
     }
 
+    /// Onglet visé par un appel d'agent : `page_id` doit être À LUI ; sans `page_id`, son onglet attitré
+    /// (créé au premier besoin). Jamais « le dernier onglet sélectionné » d'un autre.
+    async fn resolve_agent_page(&self, agent: &str, page_id: Option<&str>) -> Result<String> {
+        self.begin_agent(agent, false).await?;
+        if let Some(id) = page_id {
+            let owner = self.owner_of(id).await;
+            if owner.as_deref() != Some(agent) {
+                anyhow::bail!(
+                    "l'onglet {id} n'appartient pas à la session « {agent} » ({}). Ouvre le tien avec browser_tabs action=new",
+                    owner.map(|o| format!("il est à « {o} »")).unwrap_or_else(|| "il est à la session principale".to_string())
+                );
+            }
+            return Ok(id.to_string());
+        }
+        if let Some(id) = self.active_of(Some(agent)).await {
+            if self.pages.lock().await.contains_key(&id) {
+                return Ok(id);
+            }
+        }
+        let existing = self.agents.lock().await.get(agent).and_then(|s| s.pages.iter().next().cloned());
+        if let Some(id) = existing {
+            self.set_active_of(Some(agent), Some(id.clone())).await;
+            return Ok(id);
+        }
+        self.new_page_in(Some(agent), "about:blank", false, true, true).await
+    }
+
+    /// Id de l'onglet visé : celui de l'agent, ou de la session principale (jamais celui d'un autre).
+    async fn resolve_page_id(&self, agent: Option<&str>, page_id: Option<&str>) -> Result<String> {
+        Ok(match agent {
+            Some(a) => self.resolve_agent_page(a, page_id).await?,
+            None => match page_id {
+                Some(id) => {
+                    if let Some(o) = self.owner_of(id).await {
+                        anyhow::bail!("l'onglet {id} appartient à la session « {o} » : seule cette session peut l'utiliser");
+                    }
+                    id.to_string()
+                }
+                None => {
+                    self.ensure_active_page().await?;
+                    self.maybe_sync().await;
+                    // l'onglet actif a pu changer (suivi de l'utilisateur) ou disparaître
+                    self.ensure_active_page().await?
+                }
+            },
+        })
+    }
+
+    /// L'onglet visé, SANS la garde des dialogues (pour répondre justement à un dialogue en attente).
+    pub async fn page_in(&self, agent: Option<&str>, page_id: Option<&str>) -> Result<Page> {
+        let id = self.resolve_page_id(agent, page_id).await?;
+        let pages = self.pages.lock().await;
+        pages.get(&id).cloned().with_context(|| format!("page inconnue: {id}"))
+    }
+
+    /// Exécute `f` sur un onglet de la session principale (voir `with_page_as`).
     pub async fn with_page<F, Fut, T>(&self, page_id: Option<&str>, f: F) -> Result<T>
     where
         F: FnOnce(Page) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let id = match page_id {
-            Some(id) => id.to_string(),
-            None => {
-                self.ensure_active_page().await?;
-                self.maybe_sync().await;
-                // l'onglet actif a pu changer (suivi de l'utilisateur) ou disparaître
-                self.ensure_active_page().await?
-            }
-        };
+        self.with_page_as(None, page_id, f).await
+    }
+
+    /// Exécute `f` sur un onglet du périmètre de `agent` (`None` = session principale).
+    ///
+    /// - Un agent n'atteint que SES onglets ; la session principale n'atteint jamais ceux d'un agent.
+    /// - Si une question JavaScript (confirm/prompt/beforeunload) est ou devient en attente sur la page,
+    ///   l'appel s'arrête aussitôt avec une erreur qui la décrit (voir dialogs.rs) : la page est bloquée par
+    ///   Chrome tant que l'agent n'a pas décidé avec `browser_dialog`.
+    pub async fn with_page_as<F, Fut, T>(&self, agent: Option<&str>, page_id: Option<&str>, f: F) -> Result<T>
+    where
+        F: FnOnce(Page) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let id = self.resolve_page_id(agent, page_id).await?;
         let page = {
             let pages = self.pages.lock().await;
             pages.get(&id).cloned().with_context(|| format!("page inconnue: {id}"))?
@@ -629,11 +992,27 @@ impl BrowserSession {
                 "l'onglet {id} est utilisé par un autre agent (pid {pid}) : ouvre le tien avec browser_tabs action=new (isolated=true pour des cookies séparés)"
             );
         }
-        launcher::claim_tab(&self.profile_dir, &page.target_id().inner().to_string());
-        self.unfreeze(&id, &page).await;
-        self.touch(&id);
-        self.mark_active(&page).await;
-        f(page).await
+        let target = page.target_id().inner().to_string();
+        launcher::claim_tab(&self.profile_dir, &target);
+        if let Some(a) = agent {
+            self.touch_agent(a).await;
+        }
+        // Une question en attente bloque la page : AUCUNE commande ne doit lui être envoyée avant (elles
+        // resteraient accrochées jusqu'au refus automatique).
+        if let Some(d) = crate::dialogs::pending(&target) {
+            anyhow::bail!(crate::dialogs::blocked_message(&d));
+        }
+        let work = async {
+            self.unfreeze(&id, &page).await;
+            self.touch(&id);
+            self.mark_active(&page).await;
+            f(page.clone()).await
+        };
+        tokio::select! {
+            biased;
+            d = crate::dialogs::wait_pending(&target) => Err(anyhow::anyhow!(crate::dialogs::blocked_message(&d))),
+            r = work => r,
+        }
     }
 }
 

@@ -48,7 +48,11 @@ pub async fn run(
     recipe: &str,
     args: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let recipe_path = recipes_dir(project).join(format!("{recipe}.mjs"));
+    // Le nom vient d'un paramètre d'outil (donc, au bout du compte, peut-être d'une page) : refus net de tout
+    // ce qui ressemble à un chemin, puis vérification que le fichier résolu reste sous .spectra/recipes.
+    let recipe = spectra_cdp::names::validate_name(recipe).with_context(|| "nom de recette invalide")?;
+    let dir = recipes_dir(project);
+    let recipe_path = dir.join(format!("{recipe}.mjs"));
     if !recipe_path.exists() {
         bail!(
             "recipe introuvable: {} — vérifie que .spectra/recipes/{}.mjs existe dans le projet",
@@ -56,6 +60,8 @@ pub async fn run(
             recipe
         );
     }
+    // contrôle seulement : le chemin canonique Windows (\?) n'est pas un chemin que Node sait transformer en URL
+    spectra_cdp::names::contained(&dir, &recipe_path).with_context(|| "recette hors de .spectra/recipes")?;
 
     let node = which_node().context("node introuvable dans le PATH — installe Node.js pour utiliser browser_run_recipe (les autres tools natifs restent utilisables sans Node)")?;
     check_node_version(&node).await?;

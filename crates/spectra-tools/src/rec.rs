@@ -99,7 +99,7 @@ pub fn recipes_dir(project_dir: &str) -> PathBuf {
 }
 
 fn safe(name: &str) -> String {
-    name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    spectra_cdp::names::safe_file_stem(name)
 }
 
 pub fn save(project_dir: &str, r: &Recipe) -> Result<PathBuf> {
@@ -665,6 +665,11 @@ async fn run_step(page: &Page, st: &Step) -> Result<Option<String>> {
 
 /// Rejoue une recette (variables déjà résolues) dans l'onglet donné.
 pub async fn replay(page: &Page, recipe: &Recipe) -> ReplayReport {
+    replay_ex(page, recipe, None).await
+}
+
+/// Comme `replay`, avec un collecteur de preuves (captures avant/après chaque étape : `browser_prove`).
+pub async fn replay_ex(page: &Page, recipe: &Recipe, mut proof: Option<&mut crate::proof::Collector>) -> ReplayReport {
     let start = Instant::now();
     let console_mark = spectra_cdp::console::now_ms();
     let net_mark = match spectra_cdp::observers::network_buffer_for(page).await {
@@ -690,11 +695,15 @@ pub async fn replay(page: &Page, recipe: &Recipe) -> ReplayReport {
     all.extend(recipe.steps.iter().cloned());
 
     for (i, st) in all.iter().enumerate() {
+        let step_start = Instant::now();
         // une première tentative, puis une seconde après une courte pause (page qui finit de se monter)
         let mut res = run_step(page, st).await;
         if res.is_err() && is_optional(st) {
             // cible absente : on passe sans bruit
             rep.done += 1;
+            if let Some(p) = proof.as_deref_mut() {
+                p.step_done(page, i, &st.op, describe(st), true, true, None, None, step_start.elapsed().as_millis() as u64).await;
+            }
             continue;
         }
         if res.is_err() && matches!(st.op.as_str(), "click" | "hover" | "fill" | "select" | "check") {
@@ -704,13 +713,19 @@ pub async fn replay(page: &Page, recipe: &Recipe) -> ReplayReport {
         }
         match res {
             Ok(note) => {
-                if let Some(n) = note {
+                if let Some(n) = &note {
                     rep.healed.push(format!("étape {} : {n}", i + 1));
                 }
                 rep.done += 1;
                 actions::settle(page, 600).await;
+                if let Some(p) = proof.as_deref_mut() {
+                    p.step_done(page, i, &st.op, describe(st), true, false, None, note, step_start.elapsed().as_millis() as u64).await;
+                }
             }
             Err(e) => {
+                if let Some(p) = proof.as_deref_mut() {
+                    p.step_done(page, i, &st.op, describe(st), false, false, Some(e.to_string()), None, step_start.elapsed().as_millis() as u64).await;
+                }
                 let near = match &st.t {
                     Some(t) => actions::near_label(page, &t.name, 3).await,
                     None => Vec::new(),
@@ -775,13 +790,13 @@ mod tests {
     fn variables_remplacees_et_manquantes_listees() {
         let r = Recipe {
             name: "x".into(),
-            steps: vec![Step { op: "fill".into(), t: Some(t("textbox", "Email", "")), v: Some("{{email}}".into()), ..Default::default() }],
+            steps: vec![Step { op: "fill".into(), t: Some(t("textbox", "Email", "")), v: Some("{{zz_var_test}}".into()), ..Default::default() }],
             ..Default::default()
         };
-        assert_eq!(placeholders(&r).into_iter().collect::<Vec<_>>(), vec!["email"]);
+        assert_eq!(placeholders(&r).into_iter().collect::<Vec<_>>(), vec!["zz_var_test"]);
         let mut args = HashMap::new();
-        assert!(resolve_vars(&r, &args).unwrap_err().to_string().contains("email"));
-        args.insert("email".to_string(), "a@b.fr".to_string());
+        assert!(resolve_vars(&r, &args).unwrap_err().to_string().contains("zz_var_test"));
+        args.insert("zz_var_test".to_string(), "a@b.fr".to_string());
         assert_eq!(resolve_vars(&r, &args).unwrap().steps[0].v.as_deref(), Some("a@b.fr"));
     }
 
@@ -790,15 +805,15 @@ mod tests {
         let mut rec = Recording::new("login", None);
         let champ = t("textbox", "Email", "");
         rec.push(Step { op: "fill".into(), t: Some(champ.clone()), v: Some("m".into()), ..Default::default() });
-        rec.push(Step { op: "fill".into(), t: Some(champ.clone()), v: Some("mathis@x.fr".into()), ..Default::default() });
+        rec.push(Step { op: "fill".into(), t: Some(champ.clone()), v: Some("alice@exemple.test".into()), ..Default::default() });
         rec.push(Step { op: "fill".into(), t: Some(t("textbox", "Mot de passe", "")), v: Some("{{password}}".into()), ..Default::default() });
         assert_eq!(rec.steps.len(), 2);
         let mut remp = HashMap::new();
-        remp.insert("mathis@x.fr".to_string(), "email".to_string());
+        remp.insert("alice@exemple.test".to_string(), "email".to_string());
         let r = rec.finish(&remp);
         assert_eq!(r.steps[0].v.as_deref(), Some("{{email}}"));
         assert_eq!(r.vars, vec!["email".to_string(), "password".to_string()]);
-        assert!(!serde_json::to_string(&r).unwrap().contains("mathis@x.fr"));
+        assert!(!serde_json::to_string(&r).unwrap().contains("alice@exemple.test"));
     }
 
     #[test]
@@ -871,7 +886,7 @@ pub async fn target_for_field(page: &Page, key: &str) -> Option<Target> {
 /// (audit, référence visuelle) et, en cas d'échec, le code probablement concerné (Cortex).
 /// Renvoie le rapport et un texte complémentaire.
 pub async fn run_full(
-    session: &Arc<spectra_cdp::BrowserSession>,
+    session: &crate::scope::Scoped,
     project_dir: &str,
     name: &str,
     args: &HashMap<String, String>,

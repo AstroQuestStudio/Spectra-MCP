@@ -27,3 +27,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 # décodage/encodage des captures pour l'empreinte visuelle (MIT/Apache-2.0)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# analyse d'URL pour la politique réseau (déjà dans l'arbre via chromiumoxide ; MIT/Apache-2.0)
+url = "2"

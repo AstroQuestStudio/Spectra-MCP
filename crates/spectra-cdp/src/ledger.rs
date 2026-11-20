@@ -12,13 +12,10 @@ pub enum LedgerEvent {
     Navigate { url: String, ts: u64 },
     Action { op: String, target: String, ok: bool, ts: u64 },
     Error { message: String, ts: u64 },
-    /// Dialog JS (alert/confirm/prompt/beforeunload) auto-géré par Spectra —
-    /// voir observers::spawn_dialog_listener. Sans ce journal, un dialog
-    /// auto-accepté serait invisible pour l'agent (aucun tool n'est bloqué,
-    /// aucune erreur ne remonte), alors que son apparition est souvent un
-    /// signal important (ex: confirmation de suppression qu'on vient
-    /// d'accepter automatiquement).
-    Dialog { dialog_type: String, message: String, auto_accepted: bool, ts: u64 },
+    /// Dialogue JS (voir dialogs.rs). `resolution` : accepted_auto (alert seulement) | pending |
+    /// accepted | dismissed | dismissed_timeout | closed_by_page. Un confirm/prompt/beforeunload
+    /// n'est JAMAIS accepté d'office : il reste `pending` jusqu'à la décision de l'agent.
+    Dialog { dialog_type: String, message: String, resolution: String, ts: u64 },
 }
 
 /// Journal passif d'une session: chaque tool pousse un évènement en fin de
@@ -32,12 +29,20 @@ pub struct SessionLedger {
     events: Vec<LedgerEvent>,
 }
 
+/// Nombre maximal d'évènements gardés par journal.
+pub const MAX_EVENTS: usize = 2000;
+
 pub type SharedLedger = Arc<AsyncMutex<SessionLedger>>;
 
 static REGISTRY: OnceLock<AsyncMutex<HashMap<String, SharedLedger>>> = OnceLock::new();
 
 fn registry() -> &'static AsyncMutex<HashMap<String, SharedLedger>> {
     REGISTRY.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+/// Oublie le journal d'un projet (session fermée).
+pub async fn forget(project_key: &str) {
+    registry().lock().await.remove(project_key);
 }
 
 pub async fn ledger_for(project_key: &str) -> SharedLedger {
@@ -49,24 +54,32 @@ pub async fn ledger_for(project_key: &str) -> SharedLedger {
 
 impl SessionLedger {
     pub fn record_navigate(&mut self, url: String) {
-        self.events.push(LedgerEvent::Navigate { url, ts: now_ms() });
+        self.push(LedgerEvent::Navigate { url, ts: now_ms() });
     }
 
     pub fn record_action(&mut self, op: impl Into<String>, target: impl Into<String>, ok: bool) {
-        self.events.push(LedgerEvent::Action { op: op.into(), target: target.into(), ok, ts: now_ms() });
+        self.push(LedgerEvent::Action { op: op.into(), target: target.into(), ok, ts: now_ms() });
     }
 
     pub fn record_error(&mut self, message: impl Into<String>) {
-        self.events.push(LedgerEvent::Error { message: message.into(), ts: now_ms() });
+        self.push(LedgerEvent::Error { message: message.into(), ts: now_ms() });
     }
 
-    pub fn record_dialog(&mut self, dialog_type: impl Into<String>, message: impl Into<String>, auto_accepted: bool) {
-        self.events.push(LedgerEvent::Dialog {
+    pub fn record_dialog(&mut self, dialog_type: impl Into<String>, message: impl Into<String>, resolution: impl Into<String>) {
+        self.push(LedgerEvent::Dialog {
             dialog_type: dialog_type.into(),
             message: message.into(),
-            auto_accepted,
+            resolution: resolution.into(),
             ts: now_ms(),
         });
+    }
+
+    /// Plafond du journal : au-delà, les plus anciens évènements sont oubliés (pas de croissance sans fin).
+    fn push(&mut self, e: LedgerEvent) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.drain(0..MAX_EVENTS / 4);
+        }
+        self.events.push(e);
     }
 
     pub fn events(&self) -> &[LedgerEvent] {

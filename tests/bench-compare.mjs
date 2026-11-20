@@ -94,7 +94,7 @@ async function run(label, exe, isNew) {
     const t0 = Date.now();
     if (isNew) {
       await c.call('browser_fill_form', { fields: [
-        { ref: 'Prénom', value: 'Mathis' }, { ref: 'Email', value: 'mathis@example.org' },
+        { ref: 'Prénom', value: 'Alice' }, { ref: 'Email', value: 'alice@example.org' },
         { ref: 'Niveau', value: 'Expert' }, { ref: 'Capitale de la France > Paris', value: 'oui' },
         { ref: 'La Terre est ronde > Oui', value: 'oui' }, { ref: "J'accepte les conditions", value: 'oui' } ] });
       const f = await c.call('browser_find', { query: 'bouton valider' });
@@ -102,8 +102,8 @@ async function run(label, exe, isNew) {
     } else {
       // ancien : une action par champ, refs à reprendre après chaque action
       const step = async (fn) => { const s = await c.call('browser_snapshot', {}); return fn(unwrap(s.text)); };
-      await step((s) => c.call('browser_type', { ref: refOf(s, 'textbox', 'Prénom'), text: 'Mathis' }));
-      await step((s) => c.call('browser_type', { ref: refOf(s, 'textbox', 'Email'), text: 'mathis@example.org' }));
+      await step((s) => c.call('browser_type', { ref: refOf(s, 'textbox', 'Prénom'), text: 'Alice' }));
+      await step((s) => c.call('browser_type', { ref: refOf(s, 'textbox', 'Email'), text: 'alice@example.org' }));
       await step((s) => c.call('browser_select_option', { ref: refOf(s, 'combobox', 'Niveau'), value: 'exp' }));
       await step((s) => c.call('browser_click', { ref: refOf(s, 'radio', 'Paris') }));
       await step((s) => c.call('browser_click', { ref: refOf(s, 'radio', 'Oui') }));
@@ -113,7 +113,7 @@ async function run(label, exe, isNew) {
     R.qcmCalls = c.stats.calls; R.qcmChars = c.stats.chars; R.qcmTokens = tok(c.stats.chars); R.qcmMs = Date.now() - t0;
     const ev = await c.call('browser_evaluate', { expression: "document.getElementById('resultat').textContent" });
     R.qcmResult = ev.text.slice(0, 200);
-    R.qcmCorrect = /"prenom":"Mathis"/.test(ev.text) && /"q1":"paris"/.test(ev.text) && /"cgu":"on"/.test(ev.text);
+    R.qcmCorrect = /"prenom":"Alice"/.test(ev.text) && /"q1":"paris"/.test(ev.text) && /"cgu":"on"/.test(ev.text);
 
     // 3. Capture d'écran
     r = await c.call('browser_screenshot', {});

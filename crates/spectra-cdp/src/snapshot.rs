@@ -178,6 +178,19 @@ pub async fn fetch_nodes(page: &Page) -> Result<Vec<RawAxNode>> {
 }
 
 /// Oublie refs et dernier rendu de la page (navigation vers un autre document).
+/// Libère tout ce que le module garde pour une page FERMÉE (refs, dernier rendu, accessibilité activée).
+pub async fn release_target(target: &str) {
+    crate::refs::reset(target).await;
+    last_render().lock().await.remove(target);
+    if let Some(set) = ENABLED_PAGES.get() {
+        set.lock().await.remove(target);
+    }
+}
+
+pub async fn tracked_pages() -> usize {
+    last_render().lock().await.len()
+}
+
 pub async fn forget_page(page: &Page) {
     let target = page.target_id().inner().to_string();
     crate::refs::reset(&target).await;

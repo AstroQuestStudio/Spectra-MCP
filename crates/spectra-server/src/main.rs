@@ -32,8 +32,74 @@ async fn main() -> anyhow::Result<()> {
     // attacher par erreur un Chrome déjà orphelin plutôt que d'en spawn un propre.
     spectra_cdp::launcher::sweep_orphaned_chromes();
 
+    // Sous-commande sans MCP : `spectra-server capture <url> [--timeout S] [--json-responses] [--project DIR] [--session ID] [--out FICHIER]`
+    // (voir docs/RENDER.md). Écrit le JSON `spectra.render/1` sur stdout.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("capture") {
+        return capture_cli(&argv[1..]).await;
+    }
+
     let service = SpectraTools::new().serve(stdio()).await?;
     service.waiting().await?;
 
     Ok(())
+}
+
+async fn capture_cli(args: &[String]) -> anyhow::Result<()> {
+    let mut url: Option<String> = None;
+    let (mut timeout, mut json_responses, mut project, mut session, mut out) = (30u64, false, None::<String>, format!("capture-{}", std::process::id()), None::<String>);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                i += 1;
+                timeout = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(30);
+            }
+            "--json-responses" => json_responses = true,
+            "--json" => {}
+            "--project" => {
+                i += 1;
+                project = args.get(i).cloned();
+            }
+            "--session" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    session = v.clone();
+                }
+            }
+            "--out" => {
+                i += 1;
+                out = args.get(i).cloned();
+            }
+            other if !other.starts_with("--") && url.is_none() => url = Some(other.to_string()),
+            other => {
+                eprintln!("option inconnue : {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(url) = url else {
+        eprintln!("usage : spectra-server capture <url> [--timeout S] [--json-responses] [--project DIR] [--session ID] [--out FICHIER]");
+        std::process::exit(2);
+    };
+    let tools = SpectraTools::new();
+    let opts = spectra_cdp::render::RenderOpts { timeout: std::time::Duration::from_secs(timeout.clamp(3, 180)), json_responses };
+    let res = tools.render_headless(project, &session, &url, &opts).await;
+    let (text, code) = match res {
+        Ok(r) => (serde_json::to_string(&r)?, 0),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let refused = msg.contains("refusé");
+            (serde_json::json!({ "schema": "spectra.render/1", "url": url, "error": msg, "refused": refused }).to_string(), if refused { 3 } else { 1 })
+        }
+    };
+    match out {
+        Some(path) => std::fs::write(path, &text)?,
+        None => println!("{text}"),
+    }
+    tools.shutdown().await;
+    drop(tools);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    std::process::exit(code);
 }

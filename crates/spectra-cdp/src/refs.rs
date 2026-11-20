@@ -83,6 +83,10 @@ pub async fn reset(page_target_id: &str) {
     registry().lock().await.remove(page_target_id);
 }
 
+pub async fn tracked_pages() -> usize {
+    registry().lock().await.len()
+}
+
 pub async fn resolve(page_target_id: &str, r: &str) -> Option<i64> {
     registry().lock().await.get(page_target_id).and_then(|m| m.backend_of(r))
 }

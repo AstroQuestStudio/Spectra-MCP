@@ -26,9 +26,29 @@ pub struct RequestRecord {
     pub request_headers: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_headers: Option<serde_json::Value>,
+    /// Nature de la ressource (Document, XHR, Fetch, Script…), telle que Chrome la rapporte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    /// Type MIME de la réponse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
     /// Ordre d'arrivée (jamais réutilisé) : sert de repère « depuis tout à l'heure ».
     #[serde(skip)]
     pub seq: u64,
+}
+
+/// Requête en échec, format stable (`spectra.proof/1`, `failed_requests`).
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedRequest {
+    pub request_id: String,
+    pub url: String,
+    pub method: String,
+    /// Statut HTTP (≥ 400) ou absent pour un échec réseau.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Cause réseau (`net::ERR_…`) pour un échec sans réponse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +89,7 @@ impl NetworkBuffer {
         method: String,
         long_lived: bool,
         request_headers: serde_json::Value,
+        resource_type: Option<String>,
     ) {
         let domain = extract_domain(&url);
         self.next_seq += 1;
@@ -90,6 +111,8 @@ impl NetworkBuffer {
                 long_lived,
                 request_headers: Some(request_headers),
                 response_headers: None,
+                resource_type,
+                mime: None,
                 seq,
             },
         );
@@ -112,8 +135,10 @@ impl NetworkBuffer {
         status: u16,
         status_text: String,
         response_headers: serde_json::Value,
+        mime: Option<String>,
     ) {
         if let Some(r) = self.records.get_mut(request_id) {
+            r.mime = mime;
             r.status = Some(status);
             r.status_text = Some(status_text);
             r.response_headers = Some(response_headers);
@@ -142,6 +167,46 @@ impl NetworkBuffer {
             .collect();
         v.sort_by_key(|r| r.seq);
         v.into_iter().map(|r| (r.status, r.method.clone(), r.url.clone())).collect()
+    }
+
+    /// Documents (navigations, iframes) demandés depuis `mark` : (url, statut).
+    pub fn documents_since(&self, mark: u64) -> Vec<(String, Option<u16>)> {
+        let mut v: Vec<&RequestRecord> = self.records.values().filter(|r| r.seq > mark && r.resource_type.as_deref() == Some("Document")).collect();
+        v.sort_by_key(|r| r.seq);
+        v.into_iter().map(|r| (r.url.clone(), r.status)).collect()
+    }
+
+    /// Réponses JSON de fetch/XHR depuis `mark` : (request_id, url, statut, mime).
+    pub fn json_since(&self, mark: u64) -> Vec<(String, String, u16, String)> {
+        let mut v: Vec<&RequestRecord> = self
+            .records
+            .values()
+            .filter(|r| r.seq > mark && matches!(r.resource_type.as_deref(), Some("XHR") | Some("Fetch")))
+            .filter(|r| r.mime.as_deref().is_some_and(|m| m.contains("json")))
+            .filter(|r| r.status.is_some_and(|s| (200..400).contains(&s)))
+            .collect();
+        v.sort_by_key(|r| r.seq);
+        v.into_iter().map(|r| (r.request_id.clone(), r.url.clone(), r.status.unwrap_or(0), r.mime.clone().unwrap_or_default())).collect()
+    }
+
+    /// Comme `errors_since`, avec le détail structuré (identifiant, cause).
+    pub fn failed_since(&self, mark: u64) -> Vec<FailedRequest> {
+        let mut v: Vec<&RequestRecord> = self
+            .records
+            .values()
+            .filter(|r| r.seq > mark && !r.long_lived)
+            .filter(|r| r.status.map_or(false, |s| s >= 400) || r.failed_reason.as_deref().map_or(false, |f| !f.contains("ERR_ABORTED")))
+            .collect();
+        v.sort_by_key(|r| r.seq);
+        v.into_iter()
+            .map(|r| FailedRequest {
+                request_id: r.request_id.clone(),
+                url: r.url.clone(),
+                method: r.method.clone(),
+                status: r.status.filter(|s| *s >= 400),
+                failure: r.failed_reason.clone(),
+            })
+            .collect()
     }
 
     pub fn get(&self, request_id: &str) -> Option<&RequestRecord> {

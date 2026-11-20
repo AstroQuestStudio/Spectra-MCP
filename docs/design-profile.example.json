@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "name": "Profil d'exemple (générique)",
+  "description": "Exemple neutre de profil de style pour browser_design_review : à copier puis à adapter. Les valeurs sont plausibles, pas prescriptives.",
+  "widths": [375, 768, 1280, 1920],
+  "themes": ["light", "dark"],
+  "rules": [
+    {
+      "id": "contraste-texte",
+      "type": "contrast",
+      "severity": "majeur",
+      "min_ratio": 4.5,
+      "large_min_ratio": 3.0,
+      "large_px": 24,
+      "large_bold_px": 18.66
+    },
+    {
+      "id": "debordement",
+      "type": "overflow",
+      "severity": "bloquant",
+      "tolerance_px": 1,
+      "check": ["page", "culprits", "spill", "clipped"]
+    },
+    {
+      "id": "cibles-tactiles",
+      "type": "touch_target",
+      "severity": "majeur",
+      "min_size": 44,
+      "min_gap": 8,
+      "max_viewport_width": 768,
+      "ignore_inline": true
+    },
+    {
+      "id": "densite",
+      "type": "density",
+      "severity": "mineur",
+      "min_font_px": 12,
+      "max_line_chars": 85,
+      "max_interactive_per_screen": 25,
+      "max_text_blocks_per_screen": 30
+    },
+    {
+      "id": "echelle-espacement",
+      "type": "spacing_scale",
+      "severity": "mineur",
+      "step": 4,
+      "tolerance": 0.5,
+      "allow": [2],
+      "properties": ["padding", "margin", "gap"],
+      "max_per_rule": 15
+    },
+    {
+      "id": "palette",
+      "type": "palette",
+      "severity": "mineur",
+      "allowed": ["#0b5fff", "#1a1a1a", "#ffffff", "#f5f6f8", "#d92d20", "#12805c"],
+      "tolerance": 14,
+      "ignore_neutral": true,
+      "forbidden": ["#ff00ff"],
+      "forbidden_hues": [
+        { "name": "violet", "from": 255, "to": 300, "min_saturation": 0.25 }
+      ]
+    },
+    {
+      "id": "typographie",
+      "type": "typography",
+      "severity": "mineur",
+      "allowed_families": ["inter", "system-ui", "ui-monospace", "monospace"],
+      "max_families": 2,
+      "allowed_sizes": [12, 14, 16, 20, 24, 32, 48]
+    },
+    {
+      "id": "rayons-ombres",
+      "type": "radius_shadow",
+      "severity": "mineur",
+      "max_radius": 12,
+      "allow_pill": true,
+      "max_blur": 24,
+      "max_alpha": 0.25,
+      "forbid_glow": true,
+      "forbid_text_shadow": true
+    },
+    {
+      "id": "pas-de-degrade",
+      "type": "forbid_css",
+      "severity": "majeur",
+      "forbid": [
+        {
+          "property": "background-image",
+          "pattern": "gradient\\(",
+          "message": "dégradé de fond interdit par le profil"
+        },
+        {
+          "property": "backdrop-filter",
+          "pattern": "blur\\(",
+          "message": "verre dépoli (backdrop-filter) interdit"
+        }
+      ]
+    },
+    {
+      "id": "pas-de-marquee",
+      "type": "forbid_selector",
+      "severity": "bloquant",
+      "selectors": ["marquee", "blink", "font", "[style*='comic sans' i]"]
+    },
+    {
+      "id": "pas-de-placeholder",
+      "type": "forbid_text_regex",
+      "severity": "bloquant",
+      "patterns": ["lorem ipsum", "\\bTODO\\b", "\\bFIXME\\b", "texte à remplacer"],
+      "flags": "i"
+    },
+    {
+      "id": "pas-d-important",
+      "type": "forbid_important",
+      "severity": "info",
+      "max": 0
+    }
+  ],
+  "visual_rules": [
+    "La hiérarchie visuelle est claire : un seul élément principal par écran, des niveaux de titres distincts.",
+    "Les alignements suivent une grille cohérente (marges gauches communes, colonnes régulières).",
+    {
+      "id": "etats-vides",
+      "text": "Les zones vides ou en chargement ont un état explicite et soigné (pas de bloc blanc muet).",
+      "severity": "mineur",
+      "widths": [375, 1280]
+    },
+    {
+      "id": "sobriete",
+      "text": "L'écran paraît sobre et fait main : pas d'ornement gratuit, un seul accent de couleur.",
+      "question": "Cet écran contient-il des ornements décoratifs gratuits (halos, dégradés, cartes toutes identiques) ? Cite-les.",
+      "severity": "majeur"
+    }
+  ]
+}

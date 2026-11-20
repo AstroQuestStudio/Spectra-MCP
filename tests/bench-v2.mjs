@@ -109,7 +109,7 @@ try {
   r = await A.call('browser_recipe', { action: 'record', name: 'qcm-complet', description: 'remplit et valide le quiz' });
   ok(/^ok enregistrement/.test(r.text), 'recette : enregistrement démarré');
   await A.call('browser_fill_form', { fields: [
-    { ref: 'Prénom', value: 'Mathis' }, { ref: 'Email', value: '{{email}}' }, { ref: 'Niveau', value: 'Expert' },
+    { ref: 'Prénom', value: 'Alice' }, { ref: 'Email', value: '{{email}}' }, { ref: 'Niveau', value: 'Expert' },
     { ref: 'Capitale de la France > Paris', value: 'oui' }, { ref: 'La Terre est ronde > Oui', value: 'oui' }, { ref: "J'accepte les conditions", value: 'oui' } ] });
   const f = await A.call('browser_find', { query: 'bouton valider' });
   const ref = f.text.match(/\[(e\d+) button Valider\]/)[1];

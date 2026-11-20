@@ -62,7 +62,7 @@ Manually add the following entry to your MCP configuration (`~/.claude.json` or 
 
 If your client does not expand environment variables in this field, use the absolute path of the installed binary instead.
 
-Once added, `/mcp` in Claude Code should list `spectra` with its 33 tools available.
+Once added, `/mcp` in Claude Code should list `spectra` with its 38 tools available (catalog below).
 
 ## Emergency cleanup
 
@@ -85,6 +85,8 @@ browser_sessions(action="close_all")
 | Variable | Purpose |
 |---|---|
 | `SPECTRA_MAX_SESSIONS` | Maximum number of simultaneous Chrome sessions (default: 6) |
+| `SPECTRA_ALLOW_HOSTS` | Internal hosts allowed despite the network policy (`localhost:8080,192.168.1.20:*,*.dev.test`). See [`docs/SECURITY.md`](docs/SECURITY.md) |
+| `SPECTRA_DIALOG_TIMEOUT_S` | Seconds before an unanswered `confirm`/`prompt`/`beforeunload` is refused (default: 120) |
 | `SPECTRA_CHROME_PATH` | Explicit path to a Chrome/Chromium binary, if Spectra does not find it automatically in the standard locations |
 | `SPECTRA_MINIMAL_CHROME` | Set to `0` to disable the 7 additional launch flags (GPU, notifications, etc. — see docs/COMPARISON.md, section V10) that reduce Chrome's RAM footprint by about 4%. Enabled by default |
 | `SPECTRA_WINDOW_SIZE` | Window + CDP viewport resolution, format `"1920x1080"` (default: `1920x1080`, dense 16:9) |
@@ -93,6 +95,8 @@ browser_sessions(action="close_all")
 | `SPECTRA_USER_AGENT` | Custom user agent (useful in stealth mode — a default user agent containing `HeadlessChrome` is itself a detection signal); has no effect unless `SPECTRA_STEALTH` is enabled |
 
 ## Tool catalog
+
+38 tools, all prefixed `browser_`. The exact list is the one returned by `tools/list` (the `#[tool(...)]` attributes in `crates/spectra-tools/src/server.rs`); `tests/smoke.mjs` fails if it differs from the list the test declares. Every tool that acts on a page accepts `project` (project key) and `session=<id>` (agent session, see "Several agents in parallel"). Stable JSON formats: [`docs/FORMATS.md`](docs/FORMATS.md).
 
 | Tool | Description |
 |---|---|
@@ -110,25 +114,30 @@ browser_sessions(action="close_all")
 | `browser_network_requests` | Network requests grouped by domain/status |
 | `browser_network_request_detail` | Full detail of a request (headers, status) |
 | `browser_evaluate` | Runs a JavaScript expression in the page |
-| `browser_tabs` | Lists/opens/closes/selects a tab |
+| `browser_find` | Searches the whole page (text, role: "save button", "email field"): at most 8 lines `[ref role name]`. The cheapest way to target an element |
+| `browser_read` | Readable main content (articles, docs, tables), paginated (`offset`) |
+| `browser_press` | Presses a key or combination (`Enter`, `Escape`, `Control+a`...), with optional focus on a ref |
+| `browser_scroll` | Scrolls (`down`/`up`/`top`/`bottom`) or brings a ref into view |
+| `browser_context` | Copilot mode: the user's selection, active field, last click and tabs |
+| `browser_audit` | Accessibility audit (score /100, defects with refs) and performance (LCP, CLS, weight, DOM size) |
+| `browser_source` | Where does this element come from? `file:line` (React dev), components, matching code according to Cortex |
+| `browser_visual` | Visual regression: `baseline`, `compare`, `accept`, `list` |
+| `browser_budget` | Token cost gauge: `status`, `set`, `reset`, `off` |
+| `browser_tabs` | Lists/opens/closes/selects a tab; `clean` closes the others |
 | `browser_file_upload` | Uploads files to an `<input type=file>` |
 | `browser_run_recipe` | Runs a `.mjs` recipe from the current project |
-| `browser_sessions` | Lists, closes one, or closes all Chrome sessions |
-| `browser_report` | Compiles the session log (navigations, actions, errors) into a structured report |
-| `browser_act_sequence` | Runs a sequence of actions (`click`/`type`/`select_option`) in a single call, without going back through a reasoning turn between steps. With `diff_only=true`, adds a compact summary of the change (captured once, after the last step) |
-| `browser_find` | Searches the whole page (link text included) and returns ≤ 8 lines `[ref role name]`; accepts role words such as "button save". The cheapest way to target an element |
-| `browser_read` | Readable main content (articles, docs, tables), paginated, without refs |
-| `browser_press` | Presses a key or combination (Enter, Escape, Tab, Control+a…), with optional focus on a ref |
-| `browser_scroll` | Scrolls (down/up/top/bottom) or brings a ref into view |
-| `browser_drag` | Drag and drop between two refs |
-| `browser_context` | Copilot mode: the user's selection, active field, last click and tabs, as ready-to-use refs |
-| `browser_storage_state` | Saves/restores cookies and storage to reuse a signed-in session |
-| `browser_audit` | Accessibility + performance audit: score /100, defects with refs, LCP/CLS/weight/DOM size |
-| `browser_visual` | Visual regression: baseline, compare, accept, list (image shown only when there is a difference) |
-| `browser_budget` | Token budget gauge: status, set, reset, off; responses shorten from 80 % of the limit |
-| `browser_source` | Where does this element come from? file:line (React dev), components, code according to Cortex |
-| `browser_recipe` | Record, replay, list, show, delete and assert user journeys without spending tokens (no secret is ever written) |
-| `browser_suite` | Runs recipes in parallel (tabs of a single Chrome), one line per success, detailed failures |
+| `browser_recipe` | Replayable journeys without spending tokens (`.spectra/recipes/<name>.json`): `record`, `stop`, `run`, `list`, `show`, `delete`, `expect`, `expect_not` |
+| `browser_suite` | Replays several recipes in parallel (tabs of a single Chrome), with `setup` (sign-in) and optional isolation |
+| `browser_prove` | Replays a recipe and writes a proof folder (`proof.json`, before/after screenshots, console errors, failed requests). Format `spectra.proof/1` |
+| `browser_hmr` | Waits for hot reload (Vite, webpack) after an edit: `update`, `full-reload`, `error`, `timeout`, `no-hmr`. Format `spectra.hmr/1` |
+| `browser_design_review` | Design review from a JSON style profile: widths, light/dark, measurable checks, findings by severity. Format `spectra.design-review/1` (see [`docs/DESIGN_REVIEW.md`](docs/DESIGN_REVIEW.md)) |
+| `browser_render` | Renders a URL with JavaScript in an isolated context (internal network refused): final HTML, text, JSON responses, written to a file. Format `spectra.render/1` ([`docs/RENDER.md`](docs/RENDER.md)) |
+| `browser_dialog` | Pending JavaScript dialog (`confirm`, `prompt`, `beforeunload`): `status`, `accept`, `dismiss` (+ `text`). Never accepted automatically |
+| `browser_sessions` | `list`, `end` (closes YOUR agent session), `close` (one project), `close_all`, `gc` |
+| `browser_report` | Compiles the session log (navigations, actions, errors, dialogs) into a structured report |
+| `browser_act_sequence` | Runs a sequence of actions (`click`/`type`/`select_option`/`hover`/`press`) in a single call, without going back through a reasoning turn between steps. With `diff_only=true`, adds a compact summary of the change (captured once, after the last step) |
+| `browser_storage_state` | Exports (`action="export"`) or re-injects (`action="import"`) cookies + localStorage + sessionStorage of the active page, so a test session does not have to replay a full sign-in flow on an authenticated app |
+| `browser_drag` | Drags one element (`from_ref`) onto another (`to_ref`): reorder a list, move a kanban card. Progressive mouse movement (not a teleport) so that the pointer sensors of JS DnD libraries (dnd-kit, react-dnd, sortablejs) arm correctly |
 
 ## Per-project extensibility
 
@@ -166,19 +175,59 @@ By default, up to **6 simultaneous Chrome sessions** (configurable via `SPECTRA_
 
 Useful for driving several browsers in parallel — for example, simulating several users testing collaborative editing on the same application.
 
-**How to switch between sessions**: apart from `browser_launch` and `browser_run_recipe`, no tool accepts an explicit `project` parameter — they all operate on the server's "default project", the one from the last `browser_launch(project=...)` call. To act alternately on two sessions (`user_a`, `user_b`), call `browser_launch(project=...)` again before each block of actions targeting one or the other:
+### Several agents in parallel: `session=<id>`
+
+For several agents to share one Chrome without getting in each other's way, each picks a session identifier (`session=<id>`), gives it to `browser_launch`, then passes it again on **every** tool. The agent then reaches only ITS tabs; the main session never reaches an agent's tabs; neither `clean` nor the tab cap ever closes a tab that belongs to the user. It ends with `browser_sessions action=end`. Without `session`, nothing changes: main session, default project.
 
 ```
-browser_launch(project="user_a") → browser_navigate(...) → browser_click(...)
-browser_launch(project="user_b") → browser_navigate(...) → browser_click(...)
-browser_launch(project="user_a") → browser_snapshot(...)   # resumes user_a's state, unchanged in the meantime
+browser_launch(session="agent-a", headless=true)            # tabs belong to agent-a only
+browser_launch(session="agent-b", isolated=true)            # + separate cookies and storage
+browser_navigate(session="agent-a", url="...")  ->  browser_click(session="agent-a", ref="...")
+browser_navigate(session="agent-b", url="...")  ->  browser_snapshot(session="agent-b")
+browser_sessions(action="end", session="agent-a")           # closes its tabs, frees its memory
 ```
 
-Each session keeps its own state (page, refs, history) independently of which one is "active" at the server level — verified under real conditions: navigating `user_b` to another page never affects `user_a`'s state, even after several round trips.
+`browser_launch` options with `session`: `isolated` (separate browsing context) and `owner_pid` (the session closes when that process disappears). A garbage collector also closes idle sessions and the tabs of a vanished process (`browser_sessions action=gc` forces it). `project` stays the key of the Chrome (and of the `.spectra/` folder holding recipes, proofs and visual references): use it to target another project, not to share a Chrome between agents. Tests: `tests/agents.mjs`.
+
+## Persistent authentication
+
+On an authenticated app, replaying a full sign-in flow (snapshot + type x 2 + click + wait_for) at the start of every test session is expensive in tool calls and tokens. `browser_storage_state` captures cookies + localStorage + sessionStorage once after a successful sign-in, and they can then be re-injected into any future session:
+
+```
+# once, after a successful manual/scripted sign-in
+state = browser_storage_state(action="export")
+
+# in a future session (same browser or not):
+browser_navigate(url="https://my-app.example.com/")   # first navigate to the target origin
+browser_storage_state(action="import", state=state)   # cookies + localStorage + sessionStorage restored
+browser_navigate(url="https://my-app.example.com/dashboard")  # already signed in
+```
+
+localStorage/sessionStorage are inherently scoped to the browser origin, so `import` must be called AFTER navigating to the target origin, otherwise they land on the wrong origin (same constraint as Playwright's `storageState`). Cookies do not have this constraint (explicitly scoped through `domain`/`path`).
+
+## JS dialogs (alert/confirm/prompt)
+
+An `alert()` (a single button, no effect) is closed immediately and logged. A `confirm()`, `prompt()` or `beforeunload` is **never accepted automatically**: it stays pending, tools that act on the page stop with an error describing the question, and the agent decides with `browser_dialog` (`action=accept` or `dismiss`, `text` for a prompt). With no answer within `SPECTRA_DIALOG_TIMEOUT_S` seconds (default 120), the question is refused. Every dialog stays visible afterwards through `browser_dialog action=status` and `browser_report` (`summary.dialogs`).
+
+## Security
+
+Visited pages are untrusted data. By default, the internal network (localhost, 10/8, 172.16/12, 192.168/16, 169.254/16, `file:`, exotic schemes) is refused for navigation, tabs, recipes and `browser_render`, redirects and iframes included. Only the owner can override this, through configuration: `SPECTRA_ALLOW_HOSTS=localhost:8080,127.0.0.1:*` (never through a tool parameter). Details, known limits, sanitized recipe names: [`docs/SECURITY.md`](docs/SECURITY.md).
 
 ## Startup pre-warming
 
 When `SPECTRA_PREWARM=1` is set, Spectra silently pre-warms a Chrome for the current directory (the most likely project) as soon as the server starts, without blocking the MCP handshake. If the first `browser_launch`/`browser_navigate` targets that same project, it instantly picks up this already-started Chrome. If it is never consumed, it closes automatically after 20 seconds — no risk of silent accumulation.
+
+## Tests
+
+```
+node tests/smoke.mjs      # the 38 tools, one by one
+node tests/security.mjs   # network policy, JS dialogs, recipe names, console stacks
+node tests/agents.mjs     # agent sessions: isolation, closing, garbage collection, parallelism (--no-measure skips the measurement)
+```
+
+End-to-end tests: real MCP stdio protocol (no mock), real headless Chrome, pages served over local http. They compile nothing: build the binary first (`cargo build --release -p spectra-server`). The default binary is `target/release/spectra-server(.exe)`; `SPECTRA_EXE=path/to/spectra-server.exe` targets another one, and `SPECTRA_TEST_VERBOSE=1` prints the server logs. The shared MCP client is `tests/lib/mcp.mjs`. The test servers allow their local page through `SPECTRA_ALLOW_HOSTS` (otherwise the network policy refuses it).
+
+`tests/smoke.mjs` starts with a **coverage test**: the server's `tools/list` must be exactly the set of tools the file declares as covered (or excluded, with the reason written down). Adding or removing a tool without updating that file fails the suite, and every declared tool must have been called with an assertion on the real result.
 
 ## Architecture
 

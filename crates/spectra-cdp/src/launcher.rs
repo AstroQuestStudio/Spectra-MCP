@@ -255,6 +255,63 @@ pub fn release_tabs(profile_dir: &Path, only: Option<&str>) {
     }
 }
 
+// ── Onglets CRÉÉS par Spectra (jamais ceux de l'utilisateur) ──
+// `profile_dir/tab-created.json` : { target_id: pid du créateur }. Sert au ramasse-miettes d'orphelins :
+// un onglet créé par un process disparu est fermé ; un onglet que l'utilisateur a ouvert n'y figure
+// jamais, donc n'est jamais fermé d'office.
+
+fn created_file(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("tab-created.json")
+}
+
+fn read_created(profile_dir: &Path) -> std::collections::HashMap<String, u32> {
+    std::fs::read_to_string(created_file(profile_dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn mark_created(profile_dir: &Path, target_id: &str) {
+    let mut m = read_created(profile_dir);
+    m.insert(target_id.to_string(), std::process::id());
+    let _ = std::fs::write(created_file(profile_dir), serde_json::to_string(&m).unwrap_or_default());
+}
+
+/// Onglets créés par un process qui n'existe plus (hors nous).
+pub fn dead_created_tabs(profile_dir: &Path, cache: &mut std::collections::HashMap<u32, (bool, std::time::Instant)>) -> Vec<String> {
+    let me = std::process::id();
+    let now = std::time::Instant::now();
+    read_created(profile_dir)
+        .into_iter()
+        .filter(|(_, p)| *p != me)
+        .filter(|(_, p)| {
+            let alive = match cache.get(p) {
+                Some((a, t)) if now.duration_since(*t) < Duration::from_secs(10) => *a,
+                _ => {
+                    let a = process_alive(&p.to_string());
+                    cache.insert(*p, (a, now));
+                    a
+                }
+            };
+            !alive
+        })
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// Oublie ces onglets dans les deux registres (fermés, ou disparus).
+pub fn drop_tab_entries(profile_dir: &Path, ids: &[String]) {
+    let mut c = read_created(profile_dir);
+    let before = c.len();
+    c.retain(|t, _| !ids.contains(t));
+    if c.len() != before {
+        let _ = std::fs::write(created_file(profile_dir), serde_json::to_string(&c).unwrap_or_default());
+    }
+    let mut o = read_owners(profile_dir);
+    let before = o.len();
+    o.retain(|t, _| !ids.contains(t));
+    if o.len() != before {
+        write_owners(profile_dir, &o);
+    }
+}
+
 /// PID du process vivant, autre que nous, qui loue cet onglet.
 pub fn foreign_owner(profile_dir: &Path, target_id: &str, cache: &mut std::collections::HashMap<u32, (bool, std::time::Instant)>) -> Option<u32> {
     let p = *read_owners(profile_dir).get(target_id)?;
@@ -366,7 +423,12 @@ fn acquire_lock(profile_dir: &Path, port: u16) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn process_alive(pid: &str) -> bool {
+/// Ce profil a-t-il un Chrome lancé par Spectra et encore vivant ?
+fn is_spectra_chrome(profile_dir: &Path) -> bool {
+    read_chrome_pid(profile_dir).map(|p| process_alive(&p.to_string())).unwrap_or(false)
+}
+
+pub fn process_alive(pid: &str) -> bool {
     let Ok(pid_n) = pid.parse::<u32>() else { return false };
     std::process::Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid_n}"), "/NH"])
@@ -443,6 +505,8 @@ async fn spawn_chrome(
 
     let mut args = vec![
         format!("--remote-debugging-port={port}"),
+        // le port de pilotage n'écoute que sur cette machine (jamais sur le réseau)
+        "--remote-debugging-address=127.0.0.1".to_string(),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         // Pas de bandeau « Chrome est contrôlé par un logiciel de test
@@ -660,6 +724,16 @@ pub async fn launch_or_attach_ex(
 
     if mode != LaunchMode::Spawn {
         if let Some(ws_url) = probe_existing(port).await {
+            // Mode auto : on ne s'attache qu'à un Chrome que Spectra a lui-même lancé pour ce profil
+            // (son PID est noté dans le profil et le process existe). Un autre Chrome qui répond sur le
+            // même port (ex. celui de l'utilisateur lancé avec --remote-debugging-port) n'est jamais
+            // piloté sans l'ordre explicite mode=attach. SPECTRA_ATTACH_ANY=1 lève la vérification.
+            if mode == LaunchMode::Auto && !is_spectra_chrome(&profile_dir) && std::env::var("SPECTRA_ATTACH_ANY").as_deref() != Ok("1") {
+                bail!(
+                    "un Chrome répond sur le port {port} mais n'a pas été lancé par Spectra pour ce projet : attache refusée par sécurité. \
+                     Utilise browser_launch mode=attach pour l'accepter explicitement, ou ferme-le."
+                );
+            }
             let (browser, handler) = chromiumoxide::browser::Browser::connect(ws_url.clone())
                 .await
                 .context("attach sur l'instance Chrome existante")?;

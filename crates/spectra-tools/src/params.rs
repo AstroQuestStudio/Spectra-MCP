@@ -11,12 +11,22 @@ pub struct LaunchParams {
     pub mode: Option<String>,
     #[schemars(description = "Sans fenêtre (défaut: non)")]
     pub headless: Option<bool>,
+    #[schemars(description = "Ton id d'agent : onglets à toi seul ; repasse-le en `session`")]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(description = "Avec session : cookies séparés")]
+    pub isolated: Option<bool>,
+    #[schemars(description = "Avec session : pid de l'agent (sa disparition ferme la session)")]
+    pub owner_pid: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PageScopedParams {
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(description = "Seulement les changements depuis le dernier état")]
@@ -42,6 +52,9 @@ pub struct NavigateParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
     pub detail: Option<String>,
@@ -53,6 +66,9 @@ pub struct RefParams {
     pub r#ref: String,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
@@ -70,6 +86,9 @@ pub struct TypeParams {
     pub submit: Option<bool>,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
@@ -92,6 +111,9 @@ pub struct FillFormParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
     pub diff_only: Option<bool>,
@@ -106,6 +128,9 @@ pub struct SelectOptionParams {
     pub value: String,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
@@ -129,6 +154,9 @@ pub struct ScreenshotParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -142,6 +170,9 @@ pub struct FindParams {
     pub role: Option<String>,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
 }
@@ -157,6 +188,9 @@ pub struct ReadParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -168,6 +202,9 @@ pub struct PressParams {
     pub r#ref: Option<String>,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
@@ -185,6 +222,9 @@ pub struct ScrollParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -199,6 +239,9 @@ pub struct WaitForParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -211,6 +254,9 @@ pub struct ConsoleMessagesParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -221,6 +267,9 @@ pub struct NetworkRequestsParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -229,6 +278,9 @@ pub struct NetworkRequestDetailParams {
     pub request_id: String,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
 }
@@ -240,6 +292,9 @@ pub struct EvaluateParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -247,6 +302,9 @@ pub struct EvaluateParams {
 pub struct PerformanceMetricsParams {
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
 }
@@ -257,6 +315,9 @@ pub struct TabsParams {
     pub action: String,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     pub page_id: Option<String>,
     #[schemars(description = "URL pour new")]
     pub url: Option<String>,
@@ -273,6 +334,9 @@ pub struct FileUploadParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -280,6 +344,9 @@ pub struct FileUploadParams {
 pub struct RunRecipeParams {
     #[schemars(skip)]
     pub project: String,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(description = "Nom sans .mjs")]
     pub recipe: String,
     pub args: Option<serde_json::Value>,
@@ -287,8 +354,11 @@ pub struct RunRecipeParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SessionsParams {
-    #[schemars(description = "list | close | close_all")]
+    #[schemars(description = "list | end | close | close_all | gc")]
     pub action: String,
+    #[schemars(description = "Pour end")]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub project: Option<String>,
 }
@@ -299,6 +369,9 @@ pub struct ReportParams {
     pub since_ts: Option<u64>,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -324,6 +397,9 @@ pub struct StorageStateParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -336,6 +412,9 @@ pub struct DragParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
     pub diff_only: Option<bool>,
@@ -347,6 +426,9 @@ pub struct ActSequenceParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
     #[schemars(skip)]
     pub diff_only: Option<bool>,
@@ -356,6 +438,9 @@ pub struct ActSequenceParams {
 pub struct ContextParams {
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
 }
@@ -377,6 +462,9 @@ pub struct AuditParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -388,6 +476,9 @@ pub struct SourceParams {
     pub text: Option<String>,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
 }
@@ -409,6 +500,9 @@ pub struct VisualParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
 }
 
@@ -428,6 +522,9 @@ pub struct RecipeParams {
     pub vars: Option<std::collections::HashMap<String, String>>,
     #[schemars(skip)]
     pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
     #[schemars(skip)]
     pub page_id: Option<String>,
 }
@@ -451,5 +548,91 @@ pub struct SuiteParams {
     #[schemars(skip)]
     pub project: Option<String>,
     #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
     pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DialogParams {
+    #[schemars(description = "status (défaut) | accept | dismiss")]
+    pub action: Option<String>,
+    #[schemars(description = "Texte pour un prompt accepté")]
+    pub text: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HmrParams {
+    #[schemars(description = "Délai max ms (défaut 8000)")]
+    pub timeout_ms: Option<u64>,
+    #[schemars(description = "Depuis ce timestamp ms (défaut: non consommé)")]
+    pub since_ts: Option<u64>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProveParams {
+    #[schemars(description = "Nom de la recette")]
+    pub name: String,
+    #[schemars(description = "Variables {nom: valeur}")]
+    pub args: Option<std::collections::HashMap<String, String>>,
+    #[schemars(description = "Sous-dossier des preuves")]
+    pub label: Option<String>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DesignParams {
+    #[schemars(description = "Profil de style JSON (chemin)")]
+    pub profile: String,
+    #[schemars(description = "Largeurs (défaut: celles du profil)")]
+    pub widths: Option<Vec<u32>>,
+    #[schemars(description = "light | dark (défaut: ceux du profil)")]
+    pub themes: Option<Vec<String>>,
+    #[schemars(description = "Enregistrer les captures (défaut oui)")]
+    pub screenshots: Option<bool>,
+    #[schemars(description = "Constats max (défaut 40)")]
+    pub max_findings: Option<usize>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
+    #[schemars(skip)]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenderParams {
+    #[schemars(description = "URL http(s) à rendre")]
+    pub url: String,
+    #[schemars(description = "Délai max s (défaut 30)")]
+    pub timeout_s: Option<u64>,
+    #[schemars(description = "Joindre les JSON fetch/XHR")]
+    pub json_responses: Option<bool>,
+    #[schemars(skip)]
+    pub project: Option<String>,
+    #[schemars(skip)]
+    #[serde(alias = "agent_id")]
+    pub session: Option<String>,
 }

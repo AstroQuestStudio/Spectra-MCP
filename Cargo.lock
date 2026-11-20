@@ -1870,6 +1870,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1878,6 +1879,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rmcp",
+ "serde_json",
  "spectra-cdp",
  "spectra-tools",
  "tokio",

@@ -151,7 +151,7 @@ fn dir_for(project_dir: &str) -> PathBuf {
 }
 
 fn safe_name(name: &str) -> String {
-    name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    crate::names::safe_file_stem(name)
 }
 
 async fn capture(page: &Page, r#ref: Option<&str>, full_page: bool) -> Result<RgbImage> {

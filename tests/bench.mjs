@@ -70,8 +70,8 @@ try {
 
   r = await call('browser_fill_form', {
     fields: [
-      { ref: 'Prénom', value: 'Mathis' },
-      { ref: 'Email', value: 'mathis@example.org' },
+      { ref: 'Prénom', value: 'Alice' },
+      { ref: 'Email', value: 'alice@example.org' },
       { ref: 'Niveau', value: 'Expert' },
       { ref: 'Capitale de la France > Paris', value: 'oui' },
       { ref: 'La Terre est ronde > Oui', value: 'oui' },
@@ -89,7 +89,7 @@ try {
   ok(!!m, 'find « bouton valider » → ' + (m ? m[1] : r.text));
   r = await call('browser_click', { ref: m[1] });
   console.log(`[click valider] ≈ ${tok(r.text)} jetons\n${r.text}\n`);
-  ok(/"prenom":"Mathis"/.test(r.text) && /"niveau":"exp"/.test(r.text) && /"q1":"paris"/.test(r.text) && /"q2":"oui"/.test(r.text) && /"cgu":"on"/.test(r.text), 'le formulaire reçu contient les bonnes réponses (diff)');
+  ok(/"prenom":"Alice"/.test(r.text) && /"niveau":"exp"/.test(r.text) && /"q1":"paris"/.test(r.text) && /"q2":"oui"/.test(r.text) && /"cgu":"on"/.test(r.text), 'le formulaire reçu contient les bonnes réponses (diff)');
 
   // refs stables : l'ancienne ref du bouton marche encore
   r = await call('browser_click', { ref: m[1] });

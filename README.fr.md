@@ -56,7 +56,7 @@ Ajoute manuellement l'entrée suivante à ta configuration MCP (`~/.claude.json`
 }
 ```
 
-Une fois ajouté, `/mcp` dans Claude Code doit lister `spectra` avec ses 33 tools disponibles.
+Une fois ajouté, `/mcp` dans Claude Code doit lister `spectra` avec ses 38 tools disponibles (catalogue plus bas).
 
 ## Nettoyage d'urgence
 
@@ -67,6 +67,8 @@ powershell -File scripts\kill-all-spectra.ps1
 ```
 
 Ce script cible précisément les process Chrome lancés par Spectra (identifiés par leur `--user-data-dir` sous `%LOCALAPPDATA%\Spectra\profiles`) — il ne touche jamais ton Chrome personnel.
+
+En pratique, ce nettoyage manuel ne devrait presque jamais être nécessaire : chaque démarrage de `spectra-server` balaie automatiquement tous les profils connus et tue tout Chrome dont le PID persisté est vivant mais dont plus aucune session n'est active (orphelin laissé par un hard-kill du dernier serveur qui y était attaché — un `Drop` Rust ne peut par construction jamais s'exécuter sur un process tué de force, donc ce cas ne peut être nettoyé qu'a posteriori, au prochain démarrage).
 
 Alternative depuis Claude Code, sans quitter la conversation :
 
@@ -79,6 +81,8 @@ browser_sessions(action="close_all")
 | Variable | Rôle |
 |---|---|
 | `SPECTRA_MAX_SESSIONS` | Nombre maximum de sessions Chrome simultanées (défaut : 6) |
+| `SPECTRA_ALLOW_HOSTS` | Hôtes internes autorisés malgré la politique réseau (`localhost:8080,192.168.1.20:*,*.dev.test`). Voir [`docs/SECURITY.md`](docs/SECURITY.md) |
+| `SPECTRA_DIALOG_TIMEOUT_S` | Secondes avant qu'un `confirm`/`prompt`/`beforeunload` sans réponse soit refusé (défaut : 120) |
 | `SPECTRA_CHROME_PATH` | Chemin explicite vers un binaire Chrome/Chromium, si Spectra ne le trouve pas automatiquement dans les emplacements standards |
 | `SPECTRA_MINIMAL_CHROME` | Mettre à `0` pour désactiver les 7 flags de lancement additionnels (GPU, notifications, etc. — voir docs/COMPARISON.md, section V10) qui réduisent l'empreinte RAM de Chrome d'environ 4 %. Actifs par défaut |
 | `SPECTRA_WINDOW_SIZE` | Résolution fenêtre + viewport CDP, format `"1920x1080"` (défaut : `1920x1080`, 16:9 dense) |
@@ -87,6 +91,8 @@ browser_sessions(action="close_all")
 | `SPECTRA_USER_AGENT` | User-agent custom (utile en mode stealth — un user-agent par défaut contenant `HeadlessChrome` est lui-même un signal de détection), sans effet si `SPECTRA_STEALTH` n'est pas activé |
 
 ## Catalogue des tools
+
+38 outils, tous préfixés `browser_`. La liste exacte est celle de `tools/list` (les `#[tool(...)]` de `crates/spectra-tools/src/server.rs`) ; `tests/smoke.mjs` échoue si elle diffère de celle qu'il déclare. Tous les outils agissant sur une page acceptent `project` (clé de projet) et `session=<id>` (session d'agent, voir « Plusieurs agents en parallèle »). Formats JSON stables : [`docs/FORMATS.md`](docs/FORMATS.md).
 
 | Tool | Description |
 |---|---|
@@ -104,13 +110,30 @@ browser_sessions(action="close_all")
 | `browser_network_requests` | Requêtes réseau groupées par domaine/statut |
 | `browser_network_request_detail` | Détail complet d'une requête (headers, statut) |
 | `browser_evaluate` | Exécute une expression JavaScript dans la page |
-| `browser_performance_metrics` | Mesure les Core Web Vitals de la page active (LCP, CLS, FCP, TTFB) |
-| `browser_tabs` | Liste/ouvre/ferme/sélectionne un onglet |
+| `browser_find` | Cherche dans toute la page (texte, rôle : « bouton enregistrer », « champ email ») : ≤ 8 lignes `[ref rôle nom]`. Le moins cher pour cibler un élément |
+| `browser_read` | Texte lisible du contenu principal (articles, docs, tableaux), paginé (`offset`) |
+| `browser_press` | Appuie une touche ou une combinaison (`Enter`, `Escape`, `Control+a`…), avec focus optionnel sur une ref |
+| `browser_scroll` | Fait défiler (`down`/`up`/`top`/`bottom`) ou amène une ref dans la vue |
+| `browser_context` | Mode copilote : sélection, champ actif, dernier clic de l'utilisateur, onglets |
+| `browser_audit` | Audit accessibilité (note /100, défauts avec refs) et performance (LCP, CLS, poids, DOM) — remplace l'ancien `browser_performance_metrics` |
+| `browser_source` | D'où vient cet élément : `fichier:ligne` (React dev), composants, code correspondant selon Cortex |
+| `browser_visual` | Régression visuelle : `baseline`, `compare`, `accept`, `list` |
+| `browser_budget` | Jauge de coût en jetons : `status`, `set`, `reset`, `off` |
+| `browser_tabs` | Liste/ouvre/ferme/sélectionne un onglet, `clean` ferme les autres |
 | `browser_file_upload` | Upload de fichiers vers un `<input type=file>` |
 | `browser_run_recipe` | Exécute une recipe `.mjs` du projet courant |
-| `browser_sessions` | Liste, ferme une, ou ferme toutes les sessions Chrome |
-| `browser_report` | Compile le journal de la session (navigations, actions, erreurs) en un rapport structuré |
-| `browser_act_sequence` | Exécute une séquence d'actions (`click`/`type`/`select_option`) en un seul appel, sans repasser par un tour de raisonnement entre chaque étape. Avec `diff_only=true`, ajoute un résumé compact du changement (capturé une fois, après la dernière étape) |
+| `browser_recipe` | Parcours rejouables sans jetons (`.spectra/recipes/<nom>.json`) : `record`, `stop`, `run`, `list`, `show`, `delete`, `expect`, `expect_not` |
+| `browser_suite` | Rejoue plusieurs recettes en parallèle (onglets d'un même Chrome), avec `setup` (connexion), isolation optionnelle |
+| `browser_prove` | Rejoue une recette et écrit un dossier de preuves (`proof.json`, captures avant/après, erreurs console, requêtes en échec). Format `spectra.proof/1` |
+| `browser_hmr` | Attend le rechargement à chaud (Vite, webpack) après une édition : `update`, `full-reload`, `error`, `timeout`, `no-hmr`. Format `spectra.hmr/1` |
+| `browser_design_review` | Revue de design d'après un profil de style JSON : largeurs, clair/sombre, contrôles mesurables, constats par gravité. Format `spectra.design-review/1` (voir [`docs/DESIGN_REVIEW.md`](docs/DESIGN_REVIEW.md)) |
+| `browser_render` | Rend une URL avec JavaScript dans un contexte isolé (réseau interne refusé) : HTML final, texte, réponses JSON, écrits dans un fichier. Format `spectra.render/1` ([`docs/RENDER.md`](docs/RENDER.md)) |
+| `browser_dialog` | Dialogue JavaScript en attente (`confirm`, `prompt`, `beforeunload`) : `status`, `accept`, `dismiss` (+ `text`). Jamais accepté d'office |
+| `browser_sessions` | `list`, `end` (ferme TA session d'agent), `close` (un projet), `close_all`, `gc` |
+| `browser_report` | Compile le journal de la session (navigations, actions, erreurs, dialogs) en un rapport structuré |
+| `browser_act_sequence` | Exécute une séquence d'actions (`click`/`type`/`select_option`/`hover`/`press`) en un seul appel, sans repasser par un tour de raisonnement entre chaque étape. Avec `diff_only=true`, ajoute un résumé compact du changement (capturé une fois, après la dernière étape) |
+| `browser_storage_state` | Exporte (`action="export"`) ou réinjecte (`action="import"`) cookies + localStorage + sessionStorage de la page active — évite de rejouer un flow de login complet à chaque nouvelle session de test sur une appli authentifiée |
+| `browser_drag` | Glisse un élément (`from_ref`) vers un autre (`to_ref`) — réordonner une liste, déplacer une carte kanban. Mouvement de souris progressif (pas un téléportement) pour armer les capteurs de pointeur des librairies DnD JS (dnd-kit, react-dnd, sortablejs) |
 
 ## Extensibilité par projet
 
@@ -148,19 +171,61 @@ Par défaut, jusqu'à **6 sessions Chrome simultanées** (configurable via `SPEC
 
 Utile pour piloter plusieurs navigateurs en parallèle — par exemple simuler plusieurs utilisateurs testant une édition collaborative sur une même application.
 
-**Comment basculer entre sessions** : à part `browser_launch` et `browser_run_recipe`, aucun tool n'accepte de paramètre `project` explicite — tous opèrent sur le "projet par défaut" du serveur, celui du dernier `browser_launch(project=...)` appelé. Pour agir alternativement sur deux sessions (`user_a`, `user_b`), rappelle `browser_launch(project=...)` avant chaque bloc d'actions ciblant l'une ou l'autre :
+### Plusieurs agents en parallèle : `session=<id>`
+
+Pour que plusieurs agents partagent un même Chrome sans se marcher dessus, chacun choisit un identifiant de session (`session=<id>`), le donne à `browser_launch` puis le repasse sur **chaque** outil. L'agent n'atteint alors que SES onglets ; la session principale n'atteint jamais ceux d'un agent ; ni `clean` ni le plafond d'onglets ne ferment un onglet de l'utilisateur. Il termine par `browser_sessions action=end`. Sans `session`, rien ne change : session principale, projet par défaut.
 
 ```
-browser_launch(project="user_a") → browser_navigate(...) → browser_click(...)
-browser_launch(project="user_b") → browser_navigate(...) → browser_click(...)
-browser_launch(project="user_a") → browser_snapshot(...)   # reprend l'état de user_a, inchangé pendant l'intervalle
+browser_launch(session="agent-a", headless=true)            # onglets à agent-a seul
+browser_launch(session="agent-b", isolated=true)            # + cookies et stockage séparés
+browser_navigate(session="agent-a", url="...")  →  browser_click(session="agent-a", ref="...")
+browser_navigate(session="agent-b", url="...")  →  browser_snapshot(session="agent-b")
+browser_sessions(action="end", session="agent-a")           # ferme ses onglets, libère sa mémoire
 ```
 
-Chaque session garde son propre état (page, refs, historique) indépendamment de laquelle est "active" au niveau du serveur — vérifié en conditions réelles : naviguer `user_b` vers une autre page n'affecte jamais l'état de `user_a`, même après plusieurs allers-retours.
+Options de `browser_launch` avec `session` : `isolated` (contexte de navigation séparé) et `owner_pid` (la disparition de ce process ferme la session). Un ramasse-miettes referme aussi les sessions inactives et les onglets d'un process disparu (`browser_sessions action=gc` le force). `project` reste la clé du Chrome (et le dossier `.spectra/` des recettes, preuves et références visuelles) : il sert à viser un autre projet, pas à partager un Chrome entre agents. Tests : `tests/agents.mjs`.
+
+## Authentification persistante
+
+Sur une appli authentifiée, refaire un flow de login complet (snapshot + type × 2 + click + wait_for) à chaque nouvelle session de test coûte cher en tools/tokens. `browser_storage_state` capture cookies + localStorage + sessionStorage une fois après un login réussi, réinjectables ensuite dans n'importe quelle session future :
+
+```
+# une fois, après un login manuel/scripté réussi
+state = browser_storage_state(action="export")
+
+# dans une future session (même navigateur ou non) :
+browser_navigate(url="https://mon-appli.exemple.fr/")   # d'abord naviguer vers l'origine cible
+browser_storage_state(action="import", state=state)     # cookies + localStorage + sessionStorage restaurés
+browser_navigate(url="https://mon-appli.exemple.fr/dashboard")  # déjà authentifié
+```
+
+localStorage/sessionStorage sont intrinsèquement scopés à l'origine du navigateur — `import` doit être appelé APRÈS avoir navigué vers l'origine cible, sinon ils se posent sur la mauvaise origine (mêmes contraintes que `storageState` de Playwright). Les cookies, eux, n'ont pas cette contrainte (scopés explicitement via `domain`/`path`).
+
+## Dialogs JS (alert/confirm/prompt)
+
+Un `alert()` (un seul bouton, sans effet) est fermé aussitôt et journalisé. Un `confirm()`, `prompt()` ou `beforeunload` n'est **jamais accepté d'office** : il reste en attente, les outils qui agissent sur la page s'arrêtent avec une erreur qui décrit la question, et l'agent décide avec `browser_dialog` (`action=accept` ou `dismiss`, `text` pour un prompt). Sans réponse sous `SPECTRA_DIALOG_TIMEOUT_S` secondes (défaut 120), la question est refusée. Tout dialogue reste visible a posteriori via `browser_dialog action=status` et `browser_report` (`summary.dialogs`).
+
+## Sécurité
+
+Pages visitées = données non fiables. Par défaut, le réseau interne (localhost, 10/8, 172.16/12, 192.168/16, 169.254/16, `file:`, schémas exotiques) est refusé pour la navigation, les onglets, les recettes et `browser_render`, redirections et iframes comprises. Seul le propriétaire peut déroger, par configuration : `SPECTRA_ALLOW_HOSTS=localhost:8080,127.0.0.1:*` (jamais par un paramètre d'outil). Détail, limites connues, noms de recettes assainis : [`docs/SECURITY.md`](docs/SECURITY.md).
 
 ## Pré-chauffage au démarrage
 
 Avec `SPECTRA_PREWARM=1`, dès le lancement du serveur, Spectra pré-chauffe silencieusement un Chrome pour le répertoire courant (le projet le plus probable) sans bloquer le handshake MCP. Si le premier `browser_launch`/`browser_navigate` cible ce même projet, il récupère instantanément ce Chrome déjà démarré. S'il n'est jamais consommé, il se ferme automatiquement après 20 secondes — aucun risque d'accumulation silencieuse.
+
+## Tests
+
+```
+node tests/smoke.mjs      # les 38 outils, un par un
+node tests/security.mjs   # politique réseau, dialogues JS, noms de recettes, piles console
+node tests/agents.mjs     # sessions d'agent : isolation, fermeture, ramasse-miettes, parallélisme (--no-measure saute la mesure)
+```
+
+Tests de bout en bout : protocole MCP stdio réel (pas de mock), vrai Chrome sans fenêtre, pages servies en http local. Ils ne compilent rien : construis d'abord le binaire (`cargo build --release -p spectra-server`). Le binaire par défaut est `target/release/spectra-server(.exe)` ; `SPECTRA_EXE=chemin/vers/spectra-server.exe` en cible un autre, `SPECTRA_TEST_VERBOSE=1` affiche les logs du serveur. Le client MCP partagé est `tests/lib/mcp.mjs`. Les serveurs de test autorisent leur page locale par `SPECTRA_ALLOW_HOSTS` (sinon la politique réseau la refuse).
+
+`tests/smoke.mjs` commence par un **test de couverture** : la liste `tools/list` du serveur doit être exactement l'ensemble des outils que le fichier déclare couverts (ou exclus, avec la raison écrite). Ajouter ou retirer un outil sans mettre à jour ce fichier fait échouer la suite, et chaque outil déclaré doit avoir été appelé avec une assertion sur le résultat réel.
+
+Les refs `[eN]` sont stables (valables tant que l'élément existe), mais les tests cherchent la ref avec `browser_find` juste avant de s'en servir : un test ne dépend pas de cette garantie.
 
 ## Architecture
 

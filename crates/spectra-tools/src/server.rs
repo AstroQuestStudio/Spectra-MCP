@@ -1,6 +1,7 @@
 use crate::budget::{self, Budget, Level};
 use crate::params::*;
 use crate::recipe;
+use crate::scope::{self, AgentInfo, Scoped};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ServerCapabilities, ServerInfo};
@@ -62,6 +63,9 @@ const WARMUP_TTL_SECS: u64 = 20;
 pub struct SpectraTools {
     sessions: Arc<Mutex<HashMap<String, Arc<BrowserSession>>>>,
     default_project: Arc<Mutex<Option<String>>>,
+    /// Sessions d'agent connues : session → projet (donc Chrome), pid du propriétaire. Les onglets sont
+    /// dans la `BrowserSession` du projet ; ce registre dit seulement où chercher.
+    agents: Arc<Mutex<HashMap<String, AgentInfo>>>,
     /// Session pré-chauffée pour le cwd du serveur, en attente d'être
     /// consommée par le premier `session_for()` qui matche sa clé de projet.
     /// `None` une fois consommée (déplacée dans `sessions`) ou après
@@ -87,6 +91,7 @@ impl SpectraTools {
         let tools = Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             default_project: Arc::new(Mutex::new(None)),
+            agents: Arc::new(Mutex::new(HashMap::new())),
             warm_slot: Arc::new(Mutex::new(None)),
             tool_router: Self::tool_router(),
             budget: Arc::new(Mutex::new(Budget::from_env())),
@@ -118,6 +123,7 @@ impl SpectraTools {
         if std::env::var("SPECTRA_PREWARM").as_deref() == Ok("1") {
             tools.spawn_warmup();
         }
+        tools.spawn_gc();
         tools
     }
 
@@ -191,8 +197,87 @@ impl SpectraTools {
         cwd
     }
 
-    async fn session_for(&self, project: Option<String>) -> anyhow::Result<Arc<BrowserSession>> {
-        self.session_for_with_options(project, LaunchMode::Auto, false).await
+    /// Projet et agent visés par un appel. Sans `session` : session principale, projet par défaut (historique).
+    /// Avec `session` : le projet est celui de la session (ou `project` si donné), et le défaut global n'est
+    /// JAMAIS modifié — c'est ce qui permettait à un agent de passer sur le Chrome d'un autre.
+    async fn resolve_target(&self, project: Option<String>, session: Option<String>) -> anyhow::Result<(String, Option<String>)> {
+        let Some(id) = session else {
+            return Ok((self.resolve_project_key(project).await, None));
+        };
+        scope::validate_session_id(&id)?;
+        let key = match project {
+            Some(p) => p,
+            None => {
+                let known = self.agents.lock().await.get(&id).map(|i| i.project.clone());
+                match known {
+                    Some(p) => p,
+                    None => match self.default_project.lock().await.clone() {
+                        Some(p) => p,
+                        None => std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "default".to_string()),
+                    },
+                }
+            }
+        };
+        self.agents.lock().await.entry(id.clone()).or_insert_with(|| AgentInfo { project: key.clone(), owner_pid: None, created_ms: now_ms() });
+        Ok((key, Some(id)))
+    }
+
+    async fn session_for(&self, project: Option<String>, session: Option<String>) -> anyhow::Result<Scoped> {
+        let (key, agent) = self.resolve_target(project, session).await?;
+        let bs = self.session_for_with_options(Some(key), LaunchMode::Auto, false).await?;
+        if let Some(a) = &agent {
+            bs.begin_agent(a, false).await?;
+        }
+        Ok(Scoped { session: bs, agent })
+    }
+
+    /// Rendu d'une URL pour un appelant qui n'est pas un agent MCP (ligne de commande `spectra-server capture`,
+    /// Cortex Web) : Chrome sans fenêtre, session dédiée fermée à la fin.
+    pub async fn render_headless(&self, project: Option<String>, session: &str, url: &str, opts: &spectra_cdp::render::RenderOpts) -> anyhow::Result<spectra_cdp::render::RenderResult> {
+        let (key, agent) = self.resolve_target(project.or_else(|| Some("spectra-render".to_string())), Some(session.to_string())).await?;
+        let bs = self.session_for_with_options(Some(key), LaunchMode::Auto, true).await?;
+        let agent_id = agent.clone().unwrap_or_default();
+        bs.begin_agent(&agent_id, true).await?;
+        let scoped = Scoped { session: bs, agent };
+        let res = render_once(&scoped, url, opts).await;
+        let _ = self.end_agent_session(&agent_id).await;
+        res
+    }
+
+    /// Lâche toutes les sessions Chrome de CE process (le dernier à se détacher d'un profil ferme son Chrome).
+    pub async fn shutdown(&self) {
+        self.sessions.lock().await.clear();
+        self.agents.lock().await.clear();
+        *self.warm_slot.lock().await = None;
+    }
+
+    /// Ferme la session d'un agent (onglets, contexte isolé, journaux) et l'oublie. Appel explicite de
+    /// fin d'agent : `browser_sessions action=end session=<id>`.
+    pub async fn end_agent_session(&self, id: &str) -> anyhow::Result<usize> {
+        let info = self.agents.lock().await.remove(id);
+        let Some(info) = info else { anyhow::bail!("session inconnue: {id}") };
+        let bs = self.sessions.lock().await.get(&info.project).cloned();
+        match bs {
+            Some(bs) if bs.has_agent(id).await => bs.end_agent(id).await,
+            _ => Ok(0),
+        }
+    }
+
+    /// Ramasse-miettes : ferme les sessions d'agent inactives (SPECTRA_AGENT_IDLE_MIN minutes, défaut 10 ;
+    /// 0 = jamais) ou dont le process propriétaire a disparu, et les onglets laissés par des process
+    /// morts. Ne touche JAMAIS à la session principale ni aux onglets de l'utilisateur.
+    fn spawn_gc(&self) {
+        let sessions = self.sessions.clone();
+        let agents = self.agents.clone();
+        let every = std::env::var("SPECTRA_GC_INTERVAL_S").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n >= 1).unwrap_or(30);
+        tokio::spawn(async move {
+            let mut pass = 0u64;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                pass += 1;
+                gc_pass(&sessions, &agents, pass % 4 == 0).await;
+            }
+        });
     }
 
     /// Comme `session_for`, mais permet de préciser `mode`/`headless` — pris
@@ -275,7 +360,7 @@ impl SpectraTools {
         // rencontré : 12 agents lancés en parallèle avec des project distincts
         // se retrouvaient tous à contrôler le dernier Chrome lancé, faute de
         // pouvoir repréciser leur project sur les appels post-launch).
-        if let Some(project) = p.project.clone() {
+        if let (Some(project), None) = (p.project.clone(), p.session.as_ref()) {
             *self.default_project.lock().await = Some(project);
         }
         let mode = match p.mode.as_deref() {
@@ -284,11 +369,29 @@ impl SpectraTools {
             _ => LaunchMode::Auto,
         };
         let headless = p.headless.unwrap_or(false);
-        match self.session_for_with_options(p.project.clone(), mode, headless).await {
+        // Avec `session`, le défaut global n'est pas modifié (voir `resolve_target`).
+        let (key, agent) = match self.resolve_target(p.project.clone(), p.session.clone()).await {
+            Ok(x) => x,
+            Err(e) => return error_json(&e),
+        };
+        match self.session_for_with_options(Some(key.clone()), mode, headless).await {
             Ok(session) => {
-                let pages = session.page_ids().await;
+                if let Some(a) = &agent {
+                    if let Err(e) = session.begin_agent(a, p.isolated.unwrap_or(false)).await {
+                        return error_json(&e);
+                    }
+                    if let Some(info) = self.agents.lock().await.get_mut(a) {
+                        info.owner_pid = p.owner_pid;
+                        info.project = key.clone();
+                    }
+                }
+                let pages: Vec<String> = match &agent {
+                    Some(_) => session.describe_pages_for(agent.as_deref()).await.into_iter().map(|t| t.id).collect(),
+                    None => session.page_ids().await,
+                };
                 serde_json::json!({
                     "status": "ok",
+                    "session": agent,
                     "port": session.port,
                     "profile_dir": session.profile_dir.to_string_lossy(),
                     "attached_existing": session.was_attached_not_spawned(),
@@ -322,7 +425,7 @@ impl SpectraTools {
             }
         }
         let root_ref = p.root_ref.clone();
-        self.with_session_and_page(p.project, p.page_id, move |page| async move {
+        self.with_session_and_page(p.project, p.session, p.page_id, move |page| async move {
             let scoped = match root_ref {
                 Some(r) => Some(spectra_cdp::resolve_ref(&page, &r).await?),
                 None => None,
@@ -340,13 +443,25 @@ impl SpectraTools {
         let detail = spectra_cdp::snapshot::DetailLevel::parse(p.detail.as_deref());
 
         let project_key = self.resolve_project_key(p.project.clone()).await;
+        // Politique réseau : refus AVANT d'ouvrir (le garde côté Chrome revérifie chaque redirection).
+        if !matches!(url.as_str(), "back" | "forward" | "reload") {
+            if let Err(why) = spectra_cdp::netpolicy::global().check(&url).await {
+                let ledger = spectra_cdp::ledger::ledger_for(&project_key).await;
+                ledger.lock().await.record_error(format!("navigation refusée: {url}"));
+                return format!("ERR navigation refusée : {why}");
+            }
+        }
         spectra_cdp::ledger::ledger_for(&project_key).await.lock().await.record_navigate(url.clone());
+        let nav_started = spectra_cdp::console::now_ms();
+        let nav_target: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let nav_target_in = nav_target.clone();
 
         let rec_url = p.url.clone();
         let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slow_in = slow.clone();
-        let out = self.with_session_and_page(p.project.clone(), p.page_id.clone(), move |page| async move {
+        let out = self.with_session_and_page(p.project.clone(), p.session.clone(), p.page_id.clone(), move |page| async move {
             let slow = slow_in;
+            *nav_target_in.lock().await = Some(page.target_id().inner().to_string());
             match url.as_str() {
                 "back" | "forward" => {
                     let delta = if url == "back" { -1 } else { 1 };
@@ -406,6 +521,15 @@ impl SpectraTools {
         if !out.starts_with("ERR") {
             self.rec_push(&project_key, crate::rec::Step { op: "nav".into(), url: Some(rec_url), ..Default::default() }).await;
         }
+        // Redirection ou iframe refusée par le garde réseau pendant cette navigation : on le dit.
+        let mut out = out;
+        if let Some(t) = nav_target.lock().await.clone() {
+            let blocked = spectra_cdp::observers::blocked_since(&t, nav_started);
+            if !blocked.is_empty() {
+                let lines: Vec<String> = blocked.iter().take(3).map(|b| format!("⛔ bloqué par la politique réseau : {} ({})", b.url, b.reason)).collect();
+                out = format!("{}\n{out}", lines.join("\n"));
+            }
+        }
         if slow.load(std::sync::atomic::Ordering::Relaxed) && !out.starts_with("ERR") {
             return format!("⚠ chargement non terminé après {} s : contenu partiel possible (browser_wait_for ou un nouvel appel pour la suite)\n{out}", nav_timeout_s());
         }
@@ -415,7 +539,7 @@ impl SpectraTools {
     #[tool(description = "Clique sur [ref]. Renvoie les changements (diff).")]
     async fn browser_click(&self, Parameters(p): Parameters<RefParams>) -> String {
         let diff_only = p.diff_only.unwrap_or(p.detail.is_none());
-        self.act_on_ref_named("click", None, p.project, p.page_id, &p.r#ref, diff_only, |page, backend_id| async move {
+        self.act_on_ref_named("click", None, p.project, p.session, p.page_id, &p.r#ref, diff_only, |page, backend_id| async move {
             spectra_cdp::actions::click_backend_node(&page, backend_id).await
         })
         .await
@@ -429,7 +553,7 @@ impl SpectraTools {
         let rec_text = Some(p.text.clone());
         let rec_submit = submit;
         let rec_key = self.resolve_project_key(p.project.clone()).await;
-        let out = self.act_on_ref_named("type", rec_text, p.project, p.page_id, &p.r#ref, diff_only, move |page, backend_id| async move {
+        let out = self.act_on_ref_named("type", rec_text, p.project, p.session, p.page_id, &p.r#ref, diff_only, move |page, backend_id| async move {
             spectra_cdp::actions::type_into_backend_node(&page, backend_id, &text, submit).await
         })
         .await;
@@ -450,7 +574,7 @@ impl SpectraTools {
             .collect();
         let project_key = self.resolve_project_key(p.project.clone()).await;
         let recording = self.is_recording(&project_key).await;
-        match self.session_for(p.project).await {
+        match self.session_for(p.project, p.session).await {
             Ok(session) => {
                 let result = session
                     .with_page(page_id.as_deref(), move |page| async move {
@@ -486,7 +610,7 @@ impl SpectraTools {
     async fn browser_select_option(&self, Parameters(p): Parameters<SelectOptionParams>) -> String {
         let value = p.value.clone();
         let diff_only = p.diff_only.unwrap_or(p.detail.is_none());
-        self.act_on_ref_named("select", Some(p.value.clone()), p.project, p.page_id, &p.r#ref, diff_only, move |page, backend_id| async move {
+        self.act_on_ref_named("select", Some(p.value.clone()), p.project, p.session, p.page_id, &p.r#ref, diff_only, move |page, backend_id| async move {
             spectra_cdp::actions::select_option_backend_node(&page, backend_id, &value).await
         })
         .await
@@ -495,7 +619,7 @@ impl SpectraTools {
     #[tool(description = "Survole [ref] (menus, infobulles).")]
     async fn browser_hover(&self, Parameters(p): Parameters<RefParams>) -> String {
         let diff_only = p.diff_only.unwrap_or(p.detail.is_none());
-        self.act_on_ref_named("hover", None, p.project, p.page_id, &p.r#ref, diff_only, |page, backend_id| async move {
+        self.act_on_ref_named("hover", None, p.project, p.session, p.page_id, &p.r#ref, diff_only, |page, backend_id| async move {
             spectra_cdp::actions::hover_backend_node(&page, backend_id).await
         })
         .await
@@ -509,7 +633,7 @@ impl SpectraTools {
         let max_width = p.max_width.unwrap_or(1024).clamp(256, 2560);
         let quality = p.quality.unwrap_or(60);
         let r = p.r#ref.clone();
-        let session = match self.session_for(p.project.clone()).await {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(s) => s,
             Err(e) => return Ok(CallToolResult::error(vec![Content::text(error_json(&e))])),
         };
@@ -532,7 +656,7 @@ impl SpectraTools {
         let q = p.query.clone();
         let limit = p.limit.unwrap_or(8);
         let role = p.role.clone();
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let res = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -550,7 +674,7 @@ impl SpectraTools {
         let r = p.r#ref.clone();
         let offset = p.offset.unwrap_or(0);
         let max_chars = p.max_chars.unwrap_or(4000).clamp(500, 100_000);
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let res = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -574,7 +698,7 @@ impl SpectraTools {
         let diff = p.diff_only.unwrap_or(true);
         let pk = self.resolve_project_key(p.project.clone()).await;
         let key_rec = p.key.clone();
-        let out = match self.session_for(p.project.clone()).await {
+        let out = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let res = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -599,7 +723,7 @@ impl SpectraTools {
         let dir = p.direction.clone().unwrap_or_else(|| "down".to_string());
         let amount = p.amount;
         let r = p.r#ref.clone();
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let res = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -620,7 +744,7 @@ impl SpectraTools {
         let rec_text = p.text.clone();
         let pk = self.resolve_project_key(p.project.clone()).await;
         let r#ref = p.r#ref.clone();
-        let out = match self.session_for(p.project.clone()).await {
+        let out = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let result = session
                     .with_page(p.page_id.as_deref(), |page| async move {
@@ -640,14 +764,14 @@ impl SpectraTools {
         out
     }
 
-    #[tool(description = "Messages console dédupliqués (level error|warning|all).")]
+    #[tool(description = "Console dédupliquée avec piles structurées (level error|warning|all).")]
     async fn browser_console_messages(&self, Parameters(p): Parameters<ConsoleMessagesParams>) -> String {
         let level = match p.level.as_deref() {
             Some("error") => Some(spectra_cdp::console::ConsoleLevel::Error),
             Some("warning") => Some(spectra_cdp::console::ConsoleLevel::Warning),
             _ => None,
         };
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let result = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -655,7 +779,8 @@ impl SpectraTools {
                             Some(buf) => buf.lock().await.messages(level, p.since_ts),
                             None => Vec::new(),
                         };
-                        Ok(serde_json::json!({ "messages": messages }))
+                        let url = page.url().await.ok().flatten().unwrap_or_default();
+                        Ok(serde_json::json!({ "schema": "spectra.console/1", "page": { "url": url }, "messages": messages }))
                     })
                     .await;
                 match result {
@@ -670,7 +795,7 @@ impl SpectraTools {
     #[tool(description = "Requêtes réseau groupées par domaine/statut (status_filter 4xx|5xx).")]
     async fn browser_network_requests(&self, Parameters(p): Parameters<NetworkRequestsParams>) -> String {
         let filter = spectra_cdp::network::StatusFilter::parse(p.status_filter.as_deref());
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let result = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -692,7 +817,7 @@ impl SpectraTools {
 
     #[tool(description = "Détail d'une requête réseau (request_id).")]
     async fn browser_network_request_detail(&self, Parameters(p): Parameters<NetworkRequestDetailParams>) -> String {
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let result = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -718,7 +843,7 @@ impl SpectraTools {
     #[tool(description = "Exécute du JavaScript dans la page, renvoie la valeur.")]
     async fn browser_evaluate(&self, Parameters(p): Parameters<EvaluateParams>) -> String {
         let expr = p.expression.clone();
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let result = session
                     .with_page(p.page_id.as_deref(), |page| async move {
@@ -736,14 +861,17 @@ impl SpectraTools {
 
     #[tool(description = "Onglets : list | new | close | select | clean (ferme tous sauf l'actif). * = actif, v = visible, f = au focus, z = en veille (réveillé à l'usage).")]
     async fn browser_tabs(&self, Parameters(p): Parameters<TabsParams>) -> String {
-        let session = match self.session_for(p.project.clone()).await {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(s) => s,
             Err(e) => return error_json(&e),
         };
         let note = match p.action.as_str() {
             "new" => {
                 let url = p.url.as_deref().unwrap_or("about:blank");
-                session.new_page_ex(url, p.isolated.unwrap_or(false), false).await.map(|id| format!("ouvert {id}"))
+                match spectra_cdp::netpolicy::global().check(url).await {
+                    Err(why) => Err(anyhow::anyhow!("navigation refusée : {why}")),
+                    Ok(()) => session.new_page_ex(url, p.isolated.unwrap_or(false), false).await.map(|id| format!("ouvert {id}")),
+                }
             }
             "close" => match &p.page_id {
                 Some(id) => session.close_page(id).await.map(|_| format!("fermé {id}")),
@@ -778,7 +906,7 @@ impl SpectraTools {
     #[tool(description = "Audit accessibilité + performance : note /100, défauts avec refs, LCP/CLS/poids/DOM. a11y=false ou perf=false pour n'en garder qu'un.")]
     async fn browser_audit(&self, Parameters(p): Parameters<AuditParams>) -> String {
         let o = spectra_cdp::audit::AuditOpts { a11y: p.a11y.unwrap_or(true), perf: p.perf.unwrap_or(true) };
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let res = session
                     .with_page(p.page_id.as_deref(), move |page| async move { spectra_cdp::audit::audit_page(&page, &o).await })
@@ -795,7 +923,7 @@ impl SpectraTools {
     #[tool(description = "D'où vient cet élément ? fichier:ligne (React dev), composants, code selon Cortex. Avec ref ou text.")]
     async fn browser_source(&self, Parameters(p): Parameters<SourceParams>) -> String {
         let project_dir = self.resolve_project_key(p.project.clone()).await;
-        let session = match self.session_for(p.project.clone()).await {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(s) => s,
             Err(e) => return error_json(&e),
         };
@@ -839,7 +967,7 @@ impl SpectraTools {
             return Ok(CallToolResult::success(vec![Content::text(if names.is_empty() { "aucune référence".to_string() } else { names.join("\n") })]));
         }
         let name = p.name.clone().unwrap_or_else(|| "page".to_string());
-        let session = match self.session_for(p.project.clone()).await {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(s) => s,
             Err(e) => return Ok(CallToolResult::error(vec![Content::text(error_json(&e))])),
         };
@@ -893,7 +1021,7 @@ impl SpectraTools {
                 if self.is_recording(&project_dir).await {
                     return "ERR un enregistrement est déjà en cours (browser_recipe action=stop)".to_string();
                 }
-                let session = match self.session_for(p.project.clone()).await {
+                let session = match self.session_for(p.project.clone(), p.session.clone()).await {
                     Ok(s) => s,
                     Err(e) => return error_json(&e),
                 };
@@ -942,7 +1070,7 @@ impl SpectraTools {
                 }
             }
             "run" => {
-                let session = match self.session_for(p.project.clone()).await {
+                let session = match self.session_for(p.project.clone(), p.session.clone()).await {
                     Ok(s) => s,
                     Err(e) => return error_json(&e),
                 };
@@ -965,7 +1093,7 @@ impl SpectraTools {
     #[tool(description = "Recettes en parallèle (onglets d'un seul Chrome) : setup, names, parallel. Une ligne par réussite ; échecs détaillés (étape, proches, erreurs, code probable).")]
     async fn browser_suite(&self, Parameters(p): Parameters<SuiteParams>) -> String {
         let project_dir = self.resolve_project_key(p.project.clone()).await;
-        let session = match self.session_for(p.project.clone()).await {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(s) => s,
             Err(e) => return error_json(&e),
         };
@@ -1126,7 +1254,7 @@ impl SpectraTools {
 
     #[tool(description = "Mode copilote : sélection, champ actif, dernier clic de l'utilisateur (refs prêtes), onglets. Pour « ici », « ce champ ».")]
     async fn browser_context(&self, Parameters(p): Parameters<ContextParams>) -> String {
-        let session = match self.session_for(p.project.clone()).await {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(s) => s,
             Err(e) => return error_json(&e),
         };
@@ -1150,7 +1278,7 @@ impl SpectraTools {
     #[tool(description = "Injecte des fichiers dans un <input type=file> (ref de l'input lui-même, jamais du bouton qui l'ouvre).")]
     async fn browser_file_upload(&self, Parameters(p): Parameters<FileUploadParams>) -> String {
         let paths = p.paths.clone();
-        self.act_on_ref_named("upload", None, p.project, p.page_id, &p.r#ref, false, move |page, backend_id| async move {
+        self.act_on_ref_named("upload", None, p.project, p.session, p.page_id, &p.r#ref, false, move |page, backend_id| async move {
             spectra_cdp::actions::upload_files(&page, backend_id, &paths).await
         })
         .await
@@ -1160,7 +1288,7 @@ impl SpectraTools {
     async fn browser_storage_state(&self, Parameters(p): Parameters<StorageStateParams>) -> String {
         let action = p.action.clone();
         let state = p.state.clone();
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let result = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -1189,7 +1317,7 @@ impl SpectraTools {
         let to_ref = p.to_ref.clone();
         let steps = p.steps.unwrap_or(5);
         let diff_only = p.diff_only.unwrap_or(false);
-        match self.session_for(p.project.clone()).await {
+        match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(session) => {
                 let result = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
@@ -1207,7 +1335,7 @@ impl SpectraTools {
 
     #[tool(description = "Exécute une recipe .mjs du projet (.spectra/recipes/).")]
     async fn browser_run_recipe(&self, Parameters(p): Parameters<RunRecipeParams>) -> String {
-        match self.session_for(Some(p.project.clone())).await {
+        match self.session_for(Some(p.project.clone()), p.session.clone()).await {
             Ok(session) => match recipe::run(&session, &p.project, &p.recipe, p.args.clone()).await {
                 Ok(v) => v.to_string(),
                 Err(e) => error_json(&e),
@@ -1216,9 +1344,22 @@ impl SpectraTools {
         }
     }
 
-    #[tool(description = "Sessions Chrome : list | close | close_all.")]
+    #[tool(description = "Sessions : list | end (ferme ta session) | close | close_all | gc.")]
     async fn browser_sessions(&self, Parameters(p): Parameters<SessionsParams>) -> String {
         match p.action.as_str() {
+            "end" => {
+                let Some(id) = p.session.clone() else {
+                    return error_json(&anyhow::anyhow!("action=\"end\" nécessite session"));
+                };
+                match self.end_agent_session(&id).await {
+                    Ok(n) => serde_json::json!({ "ended": id, "tabs_closed": n, "tracked": spectra_cdp::session::tracked_counts().await }).to_string(),
+                    Err(e) => error_json(&e),
+                }
+            }
+            "gc" => {
+                let report = gc_pass(&self.sessions, &self.agents, true).await;
+                serde_json::json!({ "agents_closed": report.0, "orphan_tabs_closed": report.1 }).to_string()
+            }
             "close" => {
                 let Some(project) = p.project.clone() else {
                     return error_json(&anyhow::anyhow!("action=\"close\" nécessite project"));
@@ -1227,7 +1368,10 @@ impl SpectraTools {
                 match sessions.remove(&project) {
                     // Le Drop de BrowserSession (déclenché ici, dernière
                     // référence lâchée) ferme le process Chrome spawn.
-                    Some(_) => serde_json::json!({ "closed": project }).to_string(),
+                    Some(_) => {
+                        self.agents.lock().await.retain(|_, i| i.project != project);
+                        serde_json::json!({ "closed": project }).to_string()
+                    }
                     None => error_json(&anyhow::anyhow!("aucune session active pour le projet '{project}'")),
                 }
             }
@@ -1235,6 +1379,7 @@ impl SpectraTools {
                 let mut sessions = self.sessions.lock().await;
                 let mut closed: Vec<String> = sessions.keys().cloned().collect();
                 sessions.clear();
+                self.agents.lock().await.clear();
                 // Le warm-up pré-chauffé (s'il n'a pas encore été consommé)
                 // est un Chrome vivant comme les autres — close_all doit
                 // aussi le fermer, sinon il pourrait survivre à une demande
@@ -1246,11 +1391,11 @@ impl SpectraTools {
                 serde_json::json!({ "closed": closed, "count": closed.len() }).to_string()
             }
             _ => {
-                let sessions = self.sessions.lock().await;
-                let mut list: Vec<_> = sessions
-                    .iter()
-                    .map(|(k, s)| serde_json::json!({ "project": k, "port": s.port }))
-                    .collect();
+                let sessions: Vec<(String, Arc<BrowserSession>)> = self.sessions.lock().await.iter().map(|(k, s)| (k.clone(), s.clone())).collect();
+                let mut list = Vec::new();
+                for (k, s) in &sessions {
+                    list.push(serde_json::json!({ "project": k, "port": s.port, "agents": s.agent_summaries().await }));
+                }
                 if let Some((warm_key, warm_session)) = self.warm_slot.lock().await.as_ref() {
                     list.push(serde_json::json!({
                         "project": warm_key,
@@ -1258,7 +1403,7 @@ impl SpectraTools {
                         "warm_up_pending": true,
                     }));
                 }
-                serde_json::json!({ "active_sessions": list, "max_sessions": max_sessions() }).to_string()
+                serde_json::json!({ "active_sessions": list, "max_sessions": max_sessions(), "tracked": spectra_cdp::session::tracked_counts().await }).to_string()
             }
         }
     }
@@ -1305,10 +1450,182 @@ impl SpectraTools {
         .to_string()
     }
 
+    #[tool(description = "Dialogue JS en attente (confirm/prompt/beforeunload) : status | accept | dismiss. Jamais accepté d'office.")]
+    async fn browser_dialog(&self, Parameters(p): Parameters<DialogParams>) -> String {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
+            Ok(s) => s,
+            Err(e) => return error_json(&e),
+        };
+        let page = match session.session.page_in(session.agent(), p.page_id.as_deref()).await {
+            Ok(pg) => pg,
+            Err(e) => return error_json(&e),
+        };
+        let target = page.target_id().inner().to_string();
+        let project_key = self.resolve_project_key(p.project.clone()).await;
+        match p.action.as_deref().unwrap_or("status") {
+            a @ ("accept" | "dismiss") => match spectra_cdp::dialogs::resolve(&page, a == "accept", p.text.clone()).await {
+                Ok(rec) => {
+                    spectra_cdp::ledger::ledger_for(&project_key).await.lock().await.record_dialog(rec.kind.clone(), rec.message.clone(), rec.resolution.clone());
+                    serde_json::json!({ "schema": "spectra.dialog/1", "resolved": rec }).to_string()
+                }
+                Err(e) => error_json(&e),
+            },
+            _ => serde_json::json!({
+                "schema": "spectra.dialog/1",
+                "pending": spectra_cdp::dialogs::pending(&target),
+                "history": spectra_cdp::dialogs::history(&target),
+            })
+            .to_string(),
+        }
+    }
+
+    #[tool(description = "Attend le rechargement à chaud (Vite/webpack) après une édition : update | full-reload | error | timeout.")]
+    async fn browser_hmr(&self, Parameters(p): Parameters<HmrParams>) -> String {
+        let timeout = std::time::Duration::from_millis(p.timeout_ms.unwrap_or(8000).clamp(200, 120_000));
+        let since = p.since_ts;
+        match self.session_for(p.project.clone(), p.session.clone()).await {
+            Ok(session) => {
+                let res = session
+                    .with_page(p.page_id.as_deref(), move |page| async move {
+                        let target = page.target_id().inner().to_string();
+                        let buf = spectra_cdp::hmr::buffer_for(&target);
+                        let mark = spectra_cdp::console::now_ms();
+                        let out = spectra_cdp::hmr::wait(&buf, since, timeout).await;
+                        let mut errors: Vec<serde_json::Value> = Vec::new();
+                        if matches!(out.result.as_str(), "update" | "full-reload") {
+                            if out.result == "full-reload" {
+                                let _ = tokio::time::timeout(std::time::Duration::from_secs(8), page.wait_for_navigation()).await;
+                            }
+                            wait_dom_settled(&page, 2500).await;
+                            let from = out.events.iter().map(|e| e.ts).min().unwrap_or(mark).min(mark);
+                            if let Some(b) = spectra_cdp::observers::console_buffer_for(&page).await {
+                                for m in b.lock().await.messages(Some(spectra_cdp::console::ConsoleLevel::Error), Some(from)).into_iter().take(5) {
+                                    errors.push(serde_json::json!({ "text": m.text.chars().take(300).collect::<String>(), "location": m.location, "kind": m.kind }));
+                                }
+                            }
+                        }
+                        let mut v = serde_json::to_value(&out)?;
+                        v["console_errors"] = serde_json::Value::Array(errors);
+                        Ok(v)
+                    })
+                    .await;
+                match res {
+                    Ok(v) => v.to_string(),
+                    Err(e) => error_json(&e),
+                }
+            }
+            Err(e) => error_json(&e),
+        }
+    }
+
+    #[tool(description = "Rejoue une recette, écrit un dossier de preuves (captures avant/après, erreurs, requêtes en échec, pass/fail).")]
+    async fn browser_prove(&self, Parameters(p): Parameters<ProveParams>) -> String {
+        let project_dir = self.resolve_project_key(p.project.clone()).await;
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
+            Ok(s) => s,
+            Err(e) => return error_json(&e),
+        };
+        match crate::proof::run_proof(&session, &project_dir, &p.name, &p.args.clone().unwrap_or_default(), p.page_id.as_deref(), p.label.as_deref()).await {
+            Ok(rep) => {
+                // réponse courte : le détail est dans proof.json
+                serde_json::json!({
+                    "schema": rep.schema,
+                    "result": rep.result,
+                    "recipe": rep.recipe,
+                    "steps": format!("{}/{}", rep.steps_done, rep.steps_total),
+                    "failure": rep.failure,
+                    "console_errors": rep.console_errors.len(),
+                    "failed_requests": rep.failed_requests.len(),
+                    "blocked_requests": rep.blocked_requests.len(),
+                    "dir": rep.dir,
+                    "report": rep.report,
+                    "final_screenshot": rep.final_screenshot,
+                })
+                .to_string()
+            }
+            Err(e) => error_json(&e),
+        }
+    }
+
+    #[tool(description = "Revue de design d'après ton profil de style JSON (largeurs, clair/sombre, mesures) : constats par gravité.")]
+    async fn browser_design_review(&self, Parameters(p): Parameters<DesignParams>) -> String {
+        let project_dir = self.resolve_project_key(p.project.clone()).await;
+        let profile = match spectra_cdp::design::StyleProfile::load(std::path::Path::new(&p.profile)) {
+            Ok(x) => x,
+            Err(e) => return error_json(&e),
+        };
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
+            Ok(s) => s,
+            Err(e) => return error_json(&e),
+        };
+        let out_dir = std::path::PathBuf::from(&project_dir).join(".spectra").join("design").join(format!("revue-{}", spectra_cdp::console::now_ms()));
+        let report_file = out_dir.join("review.json");
+        let opts = spectra_cdp::design::ReviewOpts {
+            out_dir: out_dir.clone(),
+            widths: p.widths.clone(),
+            themes: p.themes.clone(),
+            save_screenshots: p.screenshots.unwrap_or(true),
+            max_findings: p.max_findings.unwrap_or(40),
+        };
+        let res = session
+            .with_page(p.page_id.as_deref(), move |page| async move { spectra_cdp::design::review_page(&page, &profile, &opts).await })
+            .await;
+        match res {
+            Ok(review) => {
+                let text = spectra_cdp::design::to_text(&review);
+                let _ = std::fs::create_dir_all(&out_dir);
+                match serde_json::to_string_pretty(&review).map(|j| std::fs::write(&report_file, j)) {
+                    Ok(Ok(())) => format!("{text}\nrapport JSON : {}", report_file.display()),
+                    _ => text,
+                }
+            }
+            Err(e) => error_json(&e),
+        }
+    }
+
+    #[tool(description = "Rend une URL avec JavaScript (contexte isolé, réseau interne refusé) : HTML final dans un fichier.")]
+    async fn browser_render(&self, Parameters(p): Parameters<RenderParams>) -> String {
+        let project_dir = self.resolve_project_key(p.project.clone()).await;
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
+            Ok(s) => s,
+            Err(e) => return error_json(&e),
+        };
+        let opts = spectra_cdp::render::RenderOpts {
+            timeout: std::time::Duration::from_secs(p.timeout_s.unwrap_or(30).clamp(3, 180)),
+            json_responses: p.json_responses.unwrap_or(false),
+        };
+        let res = render_once(&session, &p.url, &opts).await;
+        match res {
+            Ok(r) => {
+                let dir = std::path::PathBuf::from(&project_dir).join(".spectra").join("render");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("rendu-{}.json", spectra_cdp::console::now_ms()));
+                if let Err(e) = std::fs::write(&path, serde_json::to_string(&r).unwrap_or_default()) {
+                    return error_json(&anyhow::anyhow!("écriture de {} : {e}", path.display()));
+                }
+                serde_json::json!({
+                    "schema": r.schema,
+                    "final_url": r.final_url,
+                    "status": r.status,
+                    "title": r.title,
+                    "html_bytes": r.html.len(),
+                    "text_excerpt": r.text.chars().take(1500).collect::<String>(),
+                    "responses": r.responses.len(),
+                    "blocked": r.blocked,
+                    "console_errors": r.console_errors,
+                    "truncated": r.truncated,
+                    "file": path.to_string_lossy(),
+                })
+                .to_string()
+            }
+            Err(e) => error_json(&e),
+        }
+    }
+
     #[tool(description = "Enchaîne click/type/select_option/hover/press sans aller-retour ; renvoie le diff final. Les refs restent valables entre les étapes.")]
     async fn browser_act_sequence(&self, Parameters(p): Parameters<ActSequenceParams>) -> String {
         let project_key = self.resolve_project_key(p.project.clone()).await;
-        let session = match self.session_for(p.project.clone()).await {
+        let session = match self.session_for(p.project.clone(), p.session.clone()).await {
             Ok(s) => s,
             Err(e) => return error_json(&e),
         };
@@ -1499,7 +1816,7 @@ impl ServerHandler for SpectraTools {
                  browser_snapshot pour l'état général, browser_read pour lire un article ; (2) les refs [eN] sont \
                  STABLES : une ref reste valable après une action, inutile de reprendre un snapshot ; (3) les actions \
                  renvoient seulement les changements (diff) ; (4) browser_act_sequence enchaîne plusieurs actions ; \
-                 (5) browser_screenshot seulement pour juger le visuel ; (6) formulaires/QCM : browser_fill_form accepte des LIBELLÉS (« Prénom », « Question > Option ») sans refs ; (7) browser_context dit où en est l'utilisateur (sélection, champ actif, dernier clic)."
+                 (5) browser_screenshot seulement pour juger le visuel ; (6) formulaires/QCM : browser_fill_form accepte des LIBELLÉS (« Prénom », « Question > Option ») sans refs ; (7) browser_context dit où en est l'utilisateur (sélection, champ actif, dernier clic). PLUSIEURS AGENTS : passe `session=<ton id>` à browser_launch puis à chaque outil (tes onglets à toi seul) et termine par browser_sessions action=end ; un confirm/prompt/beforeunload n'est jamais accepté d'office : browser_dialog. Le réseau interne (localhost, 10/8, 192.168/16, 169.254/16, file:) est refusé sauf liste du propriétaire (SPECTRA_ALLOW_HOSTS)."
                     .into(),
             ),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
@@ -1509,12 +1826,12 @@ impl ServerHandler for SpectraTools {
 }
 
 impl SpectraTools {
-    async fn with_session_and_page<F, Fut>(&self, project: Option<String>, page_id: Option<String>, f: F) -> String
+    async fn with_session_and_page<F, Fut>(&self, project: Option<String>, session: Option<String>, page_id: Option<String>, f: F) -> String
     where
         F: FnOnce(chromiumoxide::page::Page) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<spectra_cdp::Snapshot>>,
     {
-        match self.session_for(project).await {
+        match self.session_for(project, session).await {
             Ok(session) => {
                 let result = session.with_page(page_id.as_deref(), f).await;
                 match result {
@@ -1526,12 +1843,12 @@ impl SpectraTools {
         }
     }
 
-    async fn act_on_ref<F, Fut>(&self, project: Option<String>, page_id: Option<String>, r: &str, diff_only: bool, f: F) -> String
+    async fn act_on_ref<F, Fut>(&self, project: Option<String>, session: Option<String>, page_id: Option<String>, r: &str, diff_only: bool, f: F) -> String
     where
         F: FnOnce(chromiumoxide::page::Page, i64) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        self.act_on_ref_named("action", None, project, page_id, r, diff_only, f).await
+        self.act_on_ref_named("action", None, project, session, page_id, r, diff_only, f).await
     }
 
     async fn act_on_ref_named<F, Fut>(
@@ -1539,6 +1856,7 @@ impl SpectraTools {
         op_name: &str,
         rec_value: Option<String>,
         project: Option<String>,
+        session: Option<String>,
         page_id: Option<String>,
         r: &str,
         diff_only: bool,
@@ -1554,7 +1872,7 @@ impl SpectraTools {
         let project_key = self.resolve_project_key(project.clone()).await;
         let recording = self.is_recording(&project_key).await;
         let op_for_closure = op_name.clone();
-        match self.session_for(project).await {
+        match self.session_for(project, session).await {
             Ok(session) => {
                 let result = session
                     .with_page(page_id.as_deref(), move |page| async move {
@@ -1698,4 +2016,67 @@ fn base64_encode(bytes: &[u8]) -> String {
         out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
     }
     out
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Délai d'inactivité (ms) avant fermeture d'une session d'agent. `SPECTRA_AGENT_IDLE_MIN` (minutes, accepte
+/// les décimales ; défaut 10 ; 0 = jamais).
+fn agent_idle_ms() -> u64 {
+    let m: f64 = std::env::var("SPECTRA_AGENT_IDLE_MIN").ok().and_then(|v| v.trim().replace(',', ".").parse().ok()).unwrap_or(10.0);
+    if m <= 0.0 {
+        0
+    } else {
+        (m * 60_000.0) as u64
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    spectra_cdp::launcher::process_alive(&pid.to_string())
+}
+
+/// Une passe du ramasse-miettes. Rend (sessions d'agent fermées, onglets orphelins fermés).
+async fn gc_pass(sessions: &Arc<Mutex<HashMap<String, Arc<BrowserSession>>>>, agents: &Arc<Mutex<HashMap<String, AgentInfo>>>, sweep: bool) -> (usize, usize) {
+    let idle = agent_idle_ms();
+    let all: Vec<(String, Arc<BrowserSession>)> = sessions.lock().await.iter().map(|(k, s)| (k.clone(), s.clone())).collect();
+    let (mut closed_agents, mut closed_tabs) = (0usize, 0usize);
+    for (project, bs) in all {
+        let mut doomed: Vec<String> = if idle > 0 { bs.idle_agents(idle).await } else { Vec::new() };
+        let infos: Vec<(String, Option<u32>)> = agents.lock().await.iter().filter(|(_, i)| i.project == project).map(|(k, i)| (k.clone(), i.owner_pid)).collect();
+        for (id, pid) in infos {
+            if let Some(pid) = pid {
+                if !doomed.contains(&id) && !pid_alive(pid) {
+                    doomed.push(id);
+                }
+            }
+        }
+        for id in doomed {
+            if bs.has_agent(&id).await && bs.end_agent(&id).await.is_ok() {
+                closed_agents += 1;
+            }
+            agents.lock().await.remove(&id);
+        }
+        if sweep {
+            closed_tabs += bs.sweep_orphans().await;
+        }
+    }
+    (closed_agents, closed_tabs)
+}
+
+/// Rend une URL dans un onglet jetable : contexte isolé, garde réseau complet, fermé ensuite.
+pub async fn render_once(session: &Scoped, url: &str, opts: &spectra_cdp::render::RenderOpts) -> anyhow::Result<spectra_cdp::render::RenderResult> {
+    // refus AVANT d'ouvrir un onglet
+    spectra_cdp::netpolicy::global().check(url).await.map_err(|why| anyhow::anyhow!("rendu refusé : {why}"))?;
+    let id = session.new_page_ex("about:blank", true, true).await?;
+    let result = session
+        .with_page(Some(&id), |page| {
+            let opts = opts.clone();
+            let url = url.to_string();
+            async move { spectra_cdp::render::capture(&page, &url, &opts).await }
+        })
+        .await;
+    let _ = session.close_page(&id).await;
+    result
 }
