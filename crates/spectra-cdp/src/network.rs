@@ -145,6 +145,23 @@ impl NetworkBuffer {
         }
     }
 
+    /// Statut et en-têtes (noms en minuscules) du dernier document reçu à cette adresse, fragment ignoré.
+    pub fn document_response(&self, url: &str) -> Option<(Option<u16>, HashMap<String, String>)> {
+        let bare = |u: &str| u.split('#').next().unwrap_or_default().to_string();
+        let r = self
+            .records
+            .values()
+            .filter(|r| r.resource_type.as_deref() == Some("Document") && bare(&r.url) == bare(url))
+            .max_by_key(|r| r.seq)?;
+        let headers = r
+            .response_headers
+            .as_ref()
+            .and_then(|h| h.as_object())
+            .map(|o| o.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str().unwrap_or_default().to_string())).collect())
+            .unwrap_or_default();
+        Some((r.status, headers))
+    }
+
     pub fn record_failure(&mut self, request_id: &str, reason: String) {
         if let Some(r) = self.records.get_mut(request_id) {
             r.failed_reason = Some(reason);

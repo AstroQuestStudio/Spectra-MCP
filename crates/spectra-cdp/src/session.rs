@@ -222,7 +222,7 @@ impl BrowserSession {
             driver: Mutex::new(outcome.browser),
             pages: Mutex::new(HashMap::new()),
             active_page_id: Mutex::new(None),
-            headless,
+            headless: outcome.headless,
             // même un Chrome déjà ouvert est remis en plein écran au premier usage
             foregrounded: std::sync::atomic::AtomicBool::new(false),
             last_activity: Arc::new(AtomicU64::new(0)),
@@ -242,6 +242,24 @@ impl BrowserSession {
     pub async fn is_alive(&self) -> bool {
         let driver = self.driver.lock().await;
         matches!(tokio::time::timeout(std::time::Duration::from_millis(2500), driver.version()).await, Ok(Ok(_)))
+    }
+
+    /// Termine cette session. Si personne d'autre n'utilise ce Chrome, il est fermé par le protocole
+    /// (`Browser.close`) : il écrit alors cookies et stockage sur disque. Un signal ne le garantit pas : une
+    /// connexion ouverte juste avant l'arrêt était perdue dans 15 essais sur 24 (Chromium de Debian, conteneur).
+    /// Le `Drop` reste le filet : arrêt forcé si Chrome n'a pas obéi, ou si une opération est encore en cours.
+    pub async fn close(self: Arc<Self>) {
+        if Arc::strong_count(&self) > 1 || launcher::shared_with_others(&self.profile_dir) {
+            return;
+        }
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(1), async { self.driver.lock().await.close().await }).await;
+        if matches!(asked, Ok(Ok(_))) {
+            launcher::wait_chrome_exit(&self.profile_dir, std::time::Duration::from_secs(2)).await;
+        }
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.headless
     }
 
     fn touch(&self, id: &str) {

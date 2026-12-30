@@ -5,7 +5,7 @@
 //  D. mesure : 2 puis 4 agents en parallèle sur des parcours différents.
 // Usage : node tests/agents.mjs [--no-measure]
 import { assert, checkExe, failureCount, serve, sleep, startClient } from './lib/mcp.mjs';
-import { spawn, execSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 checkExe();
 const MEASURE = !process.argv.includes('--no-measure');
@@ -144,7 +144,7 @@ await second.callTool('browser_navigate', { session: 'agent-tue', url: `${app.ur
 await sleep(300);
 const withDead = (await targets()).filter((t) => t.url.includes('/p/6')).length;
 assert(withDead === 1, 'le second process a ouvert un onglet', withDead);
-execSync(`taskkill /F /PID ${second.proc.pid}`, { stdio: 'ignore' });
+process.kill(second.proc.pid, "SIGKILL"); // arrêt brutal : aucun nettoyage possible côté serveur
 let swept = false;
 for (let i = 0; i < 40 && !swept; i++) {
   await text(main, 'agent-c', 'document.title');

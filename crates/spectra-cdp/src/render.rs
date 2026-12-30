@@ -69,6 +69,9 @@ pub struct RenderResult {
     pub documents: Vec<String>,
     /// Requêtes refusées par la politique réseau.
     pub blocked: Vec<crate::observers::BlockedRequest>,
+    /// Mur anti-bot reçu à la place du contenu (voir walls.rs) : `html` et `text` sont alors ceux du mur.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall: Option<crate::walls::Wall>,
     pub console_errors: usize,
     pub truncated: Truncated,
     pub elapsed_ms: u64,
@@ -182,6 +185,7 @@ pub async fn capture(page: &Page, url: &str, opts: &RenderOpts) -> Result<Render
         }
     }
     let blocked = crate::observers::blocked_since(&target, started_ms);
+    let wall = crate::walls::detect(page).await;
     let console_errors = match crate::observers::console_buffer_for(page).await {
         Some(b) => b.lock().await.messages(Some(crate::console::ConsoleLevel::Error), Some(started_ms)).len(),
         None => 0,
@@ -197,6 +201,7 @@ pub async fn capture(page: &Page, url: &str, opts: &RenderOpts) -> Result<Render
         responses,
         documents,
         blocked,
+        wall,
         console_errors,
         truncated: Truncated { html: t_html, text: t_text, responses: t_resp },
         elapsed_ms: started.elapsed().as_millis() as u64,

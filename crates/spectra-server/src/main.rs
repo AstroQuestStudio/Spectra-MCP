@@ -1,3 +1,5 @@
+mod cli;
+
 use rmcp::transport::stdio;
 use rmcp::ServiceExt;
 use spectra_tools::SpectraTools;
@@ -24,6 +26,14 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)))
         .init();
 
+    // Sous-commandes sans navigateur partagé : voir cli.rs.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        Some("identity") => std::process::exit(cli::identity(&argv[1..])),
+        Some("doctor") => std::process::exit(cli::doctor().await),
+        _ => {}
+    }
+
     tracing::info!("spectra-server démarrage (stdio)");
 
     // Auto-guérison des Chrome orphelins laissés par un hard-kill du dernier
@@ -34,15 +44,46 @@ async fn main() -> anyhow::Result<()> {
 
     // Sous-commande sans MCP : `spectra-server capture <url> [--timeout S] [--json-responses] [--project DIR] [--session ID] [--out FICHIER]`
     // (voir docs/RENDER.md). Écrit le JSON `spectra.render/1` sur stdout.
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("capture") {
         return capture_cli(&argv[1..]).await;
     }
 
-    let service = SpectraTools::new().serve(stdio()).await?;
-    service.waiting().await?;
+    let tools = SpectraTools::new();
+    // Un signal pendant la poignée de main compte aussi : tout est dans la même course.
+    let served = async {
+        let service = tools.clone().serve(stdio()).await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    };
+    let res = tokio::select! {
+        r = served => r,
+        () = stop_signal() => Ok(()),
+    };
+    // Le client est parti ou nous demande d'arrêter (`docker stop`, SIGTERM) : fermer Chrome, sinon il reste
+    // en mémoire jusqu'au prochain démarrage de Spectra. Borné : on sort de toute façon.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tools.shutdown()).await;
+    drop(tools);
+    if let Err(e) = &res {
+        tracing::error!("arrêt sur erreur : {e:#}");
+    }
+    // exit : la lecture de stdin par tokio est un thread bloquant qui retiendrait la fin du process
+    std::process::exit(i32::from(res.is_err()))
+}
 
-    Ok(())
+/// Se termine à la première demande d'arrêt du système.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else {
+            return std::future::pending().await;
+        };
+        tokio::select! { _ = term.recv() => {} _ = int.recv() => {} _ = hup.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn capture_cli(args: &[String]) -> anyhow::Result<()> {

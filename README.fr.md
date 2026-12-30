@@ -62,6 +62,18 @@ codex mcp add spectra -- "$HOME/.spectra/bin/spectra-server"
 Node.js 22+ doit être dans le `PATH` du serveur MCP pour les recipes. Avec une
 installation Homebrew versionnée de Node, ajouter son répertoire `bin` à cet environnement.
 
+### Conteneur
+
+```bash
+docker build -t spectra .
+```
+
+```bash
+docker run --rm --security-opt seccomp=docker/seccomp-chrome.json spectra doctor
+```
+
+Non root, bac à sable de Chrome actif (pas de `--no-sandbox`), aucun port ouvert : le client MCP lui parle par stdio (`docker run -i`). Configuration durcie, volumes et écran virtuel : [`docs/CONTAINER.md`](docs/CONTAINER.md).
+
 ## Activation dans Claude Code
 
 Ajoute manuellement l'entrée suivante à ta configuration MCP (`~/.claude.json` ou équivalent selon ta plateforme, section `mcpServers`) :
@@ -107,6 +119,9 @@ browser_sessions(action="close_all")
 | `SPECTRA_MINIMAL_CHROME` | Mettre à `0` pour désactiver les 7 flags de lancement additionnels (GPU, notifications, etc. — voir docs/COMPARISON.md, section V10) qui réduisent l'empreinte RAM de Chrome d'environ 4 %. Actifs par défaut |
 | `SPECTRA_WINDOW_SIZE` | Résolution fenêtre + viewport CDP, format `"1920x1080"` (défaut : `1920x1080`, 16:9 dense) |
 | `SPECTRA_PREWARM` | Mettre à `1` pour activer le pré-chauffage d'un Chrome dès le démarrage du serveur (TTL 20s si non consommé). Désactivé par défaut — aucun Chrome ne s'ouvre tant qu'un `browser_launch`/`browser_navigate` explicite n'est pas appelé |
+| `SPECTRA_HEADLESS` | Mettre à `1` pour ne jamais ouvrir de fenêtre. Sous Linux sans écran, Spectra passe seul en mode sans fenêtre (`headless` dans le résultat de `browser_launch` dit le mode réel) |
+| `SPECTRA_NO_SANDBOX` | Mettre à `1` pour couper le bac à sable de Chrome là où l'hôte ne le permet pas. Pages de confiance seulement, voir [`docs/CONTAINER.md`](docs/CONTAINER.md) |
+| `SPECTRA_BOT_AUTH_AGENT` | Origine https qui publie la clé publique de l'agent : les navigations sont alors signées (Web Bot Auth). Désactivé par défaut. Voir [`docs/IDENTITY.md`](docs/IDENTITY.md), aussi pour les autres `SPECTRA_BOT_AUTH_*` |
 | `SPECTRA_STEALTH` | Mettre à `1` pour désactiver les signaux de détection d'automatisation les plus visibles côté page (`navigator.webdriver`, bannière "Chrome est contrôlé", GPU désactivé) — pour piloter un site tiers qui bloque les navigateurs automatisés détectés. Désactivé par défaut (`SPECTRA_MINIMAL_CHROME` reste le mode normal, optimisé perf plutôt que discrétion). Combiner avec `ctx.addInitScript()` côté recipe pour un script d'évasion JS plus poussé (masquer `navigator.plugins`, WebGL fingerprint, etc.) |
 | `SPECTRA_USER_AGENT` | User-agent custom (utile en mode stealth — un user-agent par défaut contenant `HeadlessChrome` est lui-même un signal de détection), sans effet si `SPECTRA_STEALTH` n'est pas activé |
 

@@ -29,9 +29,9 @@ export function checkExe() {
   }
 }
 
-/** Lance un serveur MCP ; `env` complète l'environnement (ex. SPECTRA_ALLOW_HOSTS). */
-export function startClient({ env = {}, project = 'spectra-test' } = {}) {
-  const proc = spawn(EXE, [], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } });
+/** Lance un serveur MCP ; `env` complète l'environnement (ex. SPECTRA_ALLOW_HOSTS), `command` remplace le binaire (ex. docker run). */
+export function startClient({ env = {}, project = 'spectra-test', command = [EXE] } = {}) {
+  const proc = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } });
   let buf = '';
   const pending = new Map();
   proc.stdout.on('data', (d) => {

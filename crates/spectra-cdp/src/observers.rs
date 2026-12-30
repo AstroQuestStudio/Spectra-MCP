@@ -1,7 +1,7 @@
 use crate::console::{self, EntryExtra, EntryKind, SharedConsoleBuffer, StackFrame};
 use crate::network::{self, SharedNetworkBuffer};
 use chromiumoxide::cdp::browser_protocol::fetch::{
-    ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
+    ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused, FailRequestParams, HeaderEntry, RequestPattern,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
     EnableParams as NetworkEnableParams, ErrorReason, EventLoadingFailed, EventRequestWillBeSent, EventResponseReceived,
@@ -365,6 +365,30 @@ fn is_local_content(url: &str) -> bool {
     u.starts_with("data:") || u.starts_with("blob:") || u.starts_with("about:") || u.starts_with("filesystem:")
 }
 
+/// En-têtes signés d'une navigation, si le propriétaire a configuré une identité. Document principal
+/// seulement : une iframe (publicité, mesure d'audience) n'a pas à savoir quel agent visite la page. Chaque
+/// saut de redirection repasse ici et reçoit une signature liée à SON hôte.
+fn signed_headers(event: &EventRequestPaused, target: &str) -> Option<Vec<HeaderEntry>> {
+    let id = crate::identity::global()?;
+    if event.resource_type != ResourceType::Document || event.frame_id.inner() != target {
+        return None;
+    }
+    let added = id.request_headers(&event.request.url)?;
+    let is_ours = |k: &str| added.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+    // `headers` REMPLACE ceux de la requête : on repart donc de tous les en-têtes de Chrome.
+    let mut out: Vec<HeaderEntry> = event
+        .request
+        .headers
+        .inner()
+        .as_object()?
+        .iter()
+        .filter(|(k, _)| !is_ours(k))
+        .filter_map(|(k, v)| v.as_str().map(|v| HeaderEntry::new(k.clone(), v)))
+        .collect();
+    out.extend(added.iter().map(|(k, v)| HeaderEntry::new(*k, v.clone())));
+    Some(out)
+}
+
 /// Intercepte côté Chrome (`Fetch.requestPaused`) les requêtes de document — navigations, redirections à
 /// CHAQUE saut, iframes — (mode `documents`, défaut) ou toutes les requêtes (mode `all`) et refuse celles
 /// que la politique réseau interdit. Sans cela, Chrome contournerait tout contrôle fait avant `goto`.
@@ -372,12 +396,14 @@ async fn spawn_net_guard(page: &Page) {
     use crate::netpolicy::{global, guard_mode, GuardMode};
     let mode = guard_mode();
     let policy = global();
-    if mode == GuardMode::Off || policy.is_off() {
+    let enforce = mode != GuardMode::Off && !policy.is_off();
+    // La même interception sert à signer les navigations (identity.rs) : active même si le garde est coupé.
+    if !enforce && crate::identity::global().is_none() {
         return;
     }
     let pattern = RequestPattern {
         url_pattern: Some("*".to_string()),
-        resource_type: if mode == GuardMode::Documents { Some(ResourceType::Document) } else { None },
+        resource_type: if mode == GuardMode::All { None } else { Some(ResourceType::Document) },
         request_stage: None,
     };
     if page.execute(FetchEnableParams { patterns: Some(vec![pattern]), handle_auth_requests: None }).await.is_err() {
@@ -392,10 +418,12 @@ async fn spawn_net_guard(page: &Page) {
                 // une tâche par requête : une résolution DNS lente ne doit pas figer les autres
                 tokio::spawn(async move {
                     let url = event.request.url.clone();
-                    let verdict = if is_local_content(&url) { Ok(()) } else { global().check(&url).await };
+                    let verdict = if !enforce || is_local_content(&url) { Ok(()) } else { global().check(&url).await };
                     match verdict {
                         Ok(()) => {
-                            let _ = page.execute(ContinueRequestParams::new(event.request_id.clone())).await;
+                            let mut go = ContinueRequestParams::new(event.request_id.clone());
+                            go.headers = signed_headers(&event, &target);
+                            let _ = page.execute(go).await;
                         }
                         Err(reason) => {
                             record_blocked(&target, &url, &reason);

@@ -1863,7 +1863,9 @@ dependencies = [
  "chromiumoxide_types",
  "futures",
  "image",
+ "libc",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1893,6 +1895,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chromiumoxide",
+ "futures",
  "rmcp",
  "schemars",
  "serde",

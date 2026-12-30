@@ -66,6 +66,18 @@ codex mcp add spectra -- "$HOME/.spectra/bin/spectra-server"
 Ensure Node.js 22+ is on the MCP server's `PATH` to use recipes. For a Homebrew
 versioned Node installation, include its `bin` directory in that environment.
 
+### Container
+
+```bash
+docker build -t spectra .
+```
+
+```bash
+docker run --rm --security-opt seccomp=docker/seccomp-chrome.json spectra doctor
+```
+
+Non-root, Chrome's own sandbox enabled (no `--no-sandbox`), no open port: the MCP client talks to it over stdio (`docker run -i`). Hardened configuration, volumes and virtual display: [`docs/CONTAINER.md`](docs/CONTAINER.md).
+
 ## Enabling it in Claude Code
 
 Manually add the following entry to your MCP configuration (`~/.claude.json` or the equivalent for your platform, `mcpServers` section):
@@ -111,6 +123,9 @@ browser_sessions(action="close_all")
 | `SPECTRA_MINIMAL_CHROME` | Set to `0` to disable the 7 additional launch flags (GPU, notifications, etc. — see docs/COMPARISON.md, section V10) that reduce Chrome's RAM footprint by about 4%. Enabled by default |
 | `SPECTRA_WINDOW_SIZE` | Window + CDP viewport resolution, format `"1920x1080"` (default: `1920x1080`, dense 16:9) |
 | `SPECTRA_PREWARM` | Set to `1` to pre-warm a Chrome as soon as the server starts (20 s TTL if not consumed). Disabled by default: no Chrome opens until an explicit `browser_launch`/`browser_navigate` is called |
+| `SPECTRA_HEADLESS` | Set to `1` to never open a window. On Linux without a display, Spectra switches to headless by itself (`headless` in the `browser_launch` result tells the actual mode) |
+| `SPECTRA_NO_SANDBOX` | Set to `1` to disable Chrome's sandbox where the host cannot provide it. Trusted pages only, see [`docs/CONTAINER.md`](docs/CONTAINER.md) |
+| `SPECTRA_BOT_AUTH_AGENT` | Https origin that publishes your agent's public key: navigations are then signed (Web Bot Auth). Off by default. See [`docs/IDENTITY.md`](docs/IDENTITY.md) for this and the other `SPECTRA_BOT_AUTH_*` variables |
 | `SPECTRA_STEALTH` | Set to `1` to disable the most visible automation-detection signals on the page side (`navigator.webdriver`, the "Chrome is being controlled" banner, disabled GPU), to drive a third-party site that blocks detected automated browsers. Disabled by default (`SPECTRA_MINIMAL_CHROME` remains the normal mode, optimized for performance rather than discretion). Combine with `ctx.addInitScript()` on the recipe side for a more thorough JS evasion script (hiding `navigator.plugins`, WebGL fingerprint, etc.). See [Responsible use](#responsible-use) |
 | `SPECTRA_USER_AGENT` | Custom user agent (useful in stealth mode — a default user agent containing `HeadlessChrome` is itself a detection signal); has no effect unless `SPECTRA_STEALTH` is enabled |
 
@@ -233,6 +248,16 @@ An `alert()` (a single button, no effect) is closed immediately and logged. A `c
 
 Visited pages are untrusted data. By default, the internal network (localhost, 10/8, 172.16/12, 192.168/16, 169.254/16, `file:`, exotic schemes) is refused for navigation, tabs, recipes and `browser_render`, redirects and iframes included. Only the owner can override this, through configuration: `SPECTRA_ALLOW_HOSTS=localhost:8080,127.0.0.1:*` (never through a tool parameter). Details, known limits, sanitized recipe names: [`docs/SECURITY.md`](docs/SECURITY.md).
 
+## Protected sites: identify instead of disguise
+
+Spectra does not solve CAPTCHAs or fake fingerprints. It drives a real, consistent Chrome, can **sign its navigations** (Web Bot Auth, Ed25519) so that a site can verify who is visiting, and **names anti-bot walls** (Cloudflare, AWS WAF, DataDome, HUMAN, Akamai, Imperva, HTTP 429): the agent is told that it did not receive the page and what to do next, instead of summarizing "Just a moment…" or reloading in a loop. See [`docs/IDENTITY.md`](docs/IDENTITY.md).
+
+```bash
+spectra-server doctor
+```
+
+checks Chrome, sandbox, data folder, Node and identity on this machine, and prints what sites see (`seen_by_sites`).
+
 ## Startup pre-warming
 
 When `SPECTRA_PREWARM=1` is set, Spectra silently pre-warms a Chrome for the current directory (the most likely project) as soon as the server starts, without blocking the MCP handshake. If the first `browser_launch`/`browser_navigate` targets that same project, it instantly picks up this already-started Chrome. If it is never consumed, it closes automatically after 20 seconds — no risk of silent accumulation.
@@ -242,6 +267,9 @@ When `SPECTRA_PREWARM=1` is set, Spectra silently pre-warms a Chrome for the cur
 ```
 node tests/smoke.mjs      # the 38 tools, one by one
 node tests/security.mjs   # network policy, JS dialogs, recipe names, console stacks
+node tests/lifecycle.mjs  # no display, busy port, real shutdown, crashes, recycled PIDs
+node tests/identity.mjs   # signed navigations (checked by an independent verifier), anti-bot walls
+node tests/container.mjs  # the Docker image in its hardened configuration (needs docker build -t spectra .)
 node tests/agents.mjs     # agent sessions: isolation, closing, garbage collection, parallelism (--no-measure skips the measurement)
 ```
 

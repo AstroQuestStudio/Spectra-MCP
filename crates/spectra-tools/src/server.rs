@@ -246,9 +246,10 @@ impl SpectraTools {
 
     /// Lâche toutes les sessions Chrome de CE process (le dernier à se détacher d'un profil ferme son Chrome).
     pub async fn shutdown(&self) {
-        self.sessions.lock().await.clear();
+        let mut all: Vec<Arc<BrowserSession>> = self.sessions.lock().await.drain().map(|(_, s)| s).collect();
         self.agents.lock().await.clear();
-        *self.warm_slot.lock().await = None;
+        all.extend(self.warm_slot.lock().await.take().map(|(_, s)| s));
+        futures::future::join_all(all.into_iter().map(BrowserSession::close)).await;
     }
 
     /// Ferme la session d'un agent (onglets, contexte isolé, journaux) et l'oublie. Appel explicite de
@@ -393,6 +394,7 @@ impl SpectraTools {
                     "status": "ok",
                     "session": agent,
                     "port": session.port,
+                    "headless": session.is_headless(),
                     "profile_dir": session.profile_dir.to_string_lossy(),
                     "attached_existing": session.was_attached_not_spawned(),
                     "pages": pages,
@@ -457,6 +459,8 @@ impl SpectraTools {
         let nav_target_in = nav_target.clone();
 
         let rec_url = p.url.clone();
+        let wall: Arc<Mutex<Option<spectra_cdp::walls::Wall>>> = Arc::new(Mutex::new(None));
+        let wall_in = wall.clone();
         let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slow_in = slow.clone();
         let out = self.with_session_and_page(p.project.clone(), p.session.clone(), p.page_id.clone(), move |page| async move {
@@ -512,6 +516,7 @@ impl SpectraTools {
                     spectra_cdp::actions::settle(&page, 800).await;
                 }
             }
+            *wall_in.lock().await = spectra_cdp::walls::detect(&page).await;
             let (mode, max_chars) = detail.opts();
             spectra_cdp::snapshot::capture_page(&page, &spectra_cdp::snapshot::CaptureOpts { mode, max_chars, ..Default::default() })
                 .await
@@ -521,6 +526,7 @@ impl SpectraTools {
         if !out.starts_with("ERR") {
             self.rec_push(&project_key, crate::rec::Step { op: "nav".into(), url: Some(rec_url), ..Default::default() }).await;
         }
+        let wall_line = wall.lock().await.as_ref().map(|w| w.advice(spectra_cdp::identity::global().is_some()));
         // Redirection ou iframe refusée par le garde réseau pendant cette navigation : on le dit.
         let mut out = out;
         if let Some(t) = nav_target.lock().await.clone() {
@@ -529,6 +535,9 @@ impl SpectraTools {
                 let lines: Vec<String> = blocked.iter().take(3).map(|b| format!("⛔ bloqué par la politique réseau : {} ({})", b.url, b.reason)).collect();
                 out = format!("{}\n{out}", lines.join("\n"));
             }
+        }
+        if let Some(l) = wall_line.filter(|_| !out.starts_with("ERR")) {
+            out = format!("{l}\n{out}");
         }
         if slow.load(std::sync::atomic::Ordering::Relaxed) && !out.starts_with("ERR") {
             return format!("⚠ chargement non terminé après {} s : contenu partiel possible (browser_wait_for ou un nouvel appel pour la suite)\n{out}", nav_timeout_s());
@@ -1335,6 +1344,10 @@ impl SpectraTools {
 
     #[tool(description = "Exécute une recipe .mjs du projet (.spectra/recipes/).")]
     async fn browser_run_recipe(&self, Parameters(p): Parameters<RunRecipeParams>) -> String {
+        // nom vérifié AVANT d'ouvrir Chrome : un nom refusé ne doit rien lancer
+        if let Err(e) = spectra_cdp::names::validate_name(&p.recipe) {
+            return error_json(&anyhow::anyhow!("nom de recette invalide: {e}"));
+        }
         match self.session_for(Some(p.project.clone()), p.session.clone()).await {
             Ok(session) => match recipe::run(&session, &p.project, &p.recipe, p.args.clone()).await {
                 Ok(v) => v.to_string(),
@@ -1366,9 +1379,8 @@ impl SpectraTools {
                 };
                 let mut sessions = self.sessions.lock().await;
                 match sessions.remove(&project) {
-                    // Le Drop de BrowserSession (déclenché ici, dernière
-                    // référence lâchée) ferme le process Chrome spawn.
-                    Some(_) => {
+                    Some(s) => {
+                        s.close().await;
                         self.agents.lock().await.retain(|_, i| i.project != project);
                         serde_json::json!({ "closed": project }).to_string()
                     }
@@ -1377,15 +1389,16 @@ impl SpectraTools {
             }
             "close_all" => {
                 let mut sessions = self.sessions.lock().await;
-                let mut closed: Vec<String> = sessions.keys().cloned().collect();
-                sessions.clear();
+                let (mut closed, open): (Vec<String>, Vec<Arc<BrowserSession>>) = sessions.drain().unzip();
+                futures::future::join_all(open.into_iter().map(BrowserSession::close)).await;
                 self.agents.lock().await.clear();
                 // Le warm-up pré-chauffé (s'il n'a pas encore été consommé)
                 // est un Chrome vivant comme les autres — close_all doit
                 // aussi le fermer, sinon il pourrait survivre à une demande
                 // explicite de tout arrêter.
                 let mut warm = self.warm_slot.lock().await;
-                if let Some((warm_key, _)) = warm.take() {
+                if let Some((warm_key, s)) = warm.take() {
+                    s.close().await;
                     closed.push(format!("{warm_key} (warm-up)"));
                 }
                 serde_json::json!({ "closed": closed, "count": closed.len() }).to_string()

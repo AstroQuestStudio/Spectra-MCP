@@ -33,11 +33,15 @@ spectra-server capture <url> [--timeout S] [--json-responses] [--project DIR] [-
   "responses": [ { "url": "https://docs.example.com/api/page.json", "status": 200, "mime": "application/json", "body": "{…}", "truncated": false } ],
   "documents": [ "https://docs.example.com/guide/" ],
   "blocked": [ { "url": "http://169.254.169.254/", "reason": "…", "ts": 1763660000100 } ],
+  "wall": { "vendor": "Cloudflare", "kind": "challenge", "status": 403 },
   "console_errors": 0,
   "truncated": { "html": false, "text": false, "responses": false },
   "elapsed_ms": 2310
 }
 ```
+
+`wall` n'est présent que si le site a répondu par un contrôle anti-bot : `html` et `text` sont alors ceux du contrôle, **pas** le
+contenu demandé, et ne doivent pas être indexés ([`IDENTITY.md`](IDENTITY.md)).
 
 Limites (troncature signalée dans `truncated`) : HTML 3 Mio, texte 200 000 caractères, 1 000 réponses JSON,
 1 Mio par corps, 20 Mio au total. `responses` n'est rempli qu'avec `--json-responses` (corps JSON des `fetch`/XHR
