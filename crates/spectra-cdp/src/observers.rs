@@ -4,7 +4,7 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused, FailRequestParams, HeaderEntry, RequestPattern,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
-    EnableParams as NetworkEnableParams, ErrorReason, EventLoadingFailed, EventRequestWillBeSent, EventResponseReceived,
+    EnableParams as NetworkEnableParams, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
     EventWebSocketFrameReceived, ResourceType,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
@@ -211,50 +211,55 @@ async fn install_vitals_observer(page: &Page) {
     page.evaluate_on_new_document(VITALS_SCRIPT).await.ok();
 }
 
+/// Une seule tâche, requêtes d'abord : Chrome annonce toujours une requête avant sa réponse, mais des tâches
+/// séparées pouvaient traiter la fin avant le début, et la requête restait « en cours » pour toujours.
 async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
-    if let Ok(mut stream) = page.event_listener::<EventRequestWillBeSent>().await {
-        let buf = buf.clone();
-        tokio::spawn(async move {
-            while let Some(event) = stream.next().await {
-                let long_lived = matches!(
-                    event.r#type,
-                    Some(chromiumoxide::cdp::browser_protocol::network::ResourceType::WebSocket)
-                        | Some(chromiumoxide::cdp::browser_protocol::network::ResourceType::EventSource)
-                );
-                buf.lock().await.record_request(
-                    event.request_id.inner().to_string(),
-                    event.request.url.clone(),
-                    event.request.method.clone(),
-                    long_lived,
-                    event.request.headers.inner().clone(),
-                    event.r#type.as_ref().map(|t| format!("{t:?}")),
-                );
+    let (Ok(mut sent), Ok(mut received), Ok(mut finished), Ok(mut failed)) = (
+        page.event_listener::<EventRequestWillBeSent>().await,
+        page.event_listener::<EventResponseReceived>().await,
+        page.event_listener::<EventLoadingFinished>().await,
+        page.event_listener::<EventLoadingFailed>().await,
+    ) else {
+        return;
+    };
+    // la frame principale d'un onglet porte l'identifiant de sa cible
+    let main_frame = page.target_id().inner().to_string();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                Some(event) = sent.next() => {
+                    let long_lived = matches!(event.r#type, Some(ResourceType::WebSocket) | Some(ResourceType::EventSource));
+                    buf.lock().await.record_request(
+                        event.request_id.inner().to_string(),
+                        event.request.url.clone(),
+                        event.request.method.clone(),
+                        long_lived,
+                        event.request.headers.inner().clone(),
+                        event.r#type.as_ref().map(|t| format!("{t:?}")),
+                        event.loader_id.inner().to_string(),
+                    );
+                }
+                Some(event) = received.next() => {
+                    let mut b = buf.lock().await;
+                    b.record_response(
+                        event.request_id.inner(),
+                        event.response.status as u16,
+                        event.response.status_text.clone(),
+                        event.response.headers.inner().clone(),
+                        Some(event.response.mime_type.clone()),
+                    );
+                    let main = event.r#type == ResourceType::Document && event.frame_id.as_ref().is_some_and(|f| f.inner() == &main_frame);
+                    if main {
+                        b.abandon_others(event.loader_id.inner());
+                    }
+                }
+                Some(event) = finished.next() => buf.lock().await.record_finished(event.request_id.inner()),
+                Some(event) = failed.next() => buf.lock().await.record_failure(event.request_id.inner(), event.error_text.clone()),
+                else => break,
             }
-        });
-    }
-    if let Ok(mut stream) = page.event_listener::<EventResponseReceived>().await {
-        let buf = buf.clone();
-        tokio::spawn(async move {
-            while let Some(event) = stream.next().await {
-                buf.lock().await.record_response(
-                    &event.request_id.inner().to_string(),
-                    event.response.status as u16,
-                    event.response.status_text.clone(),
-                    event.response.headers.inner().clone(),
-                    Some(event.response.mime_type.clone()),
-                );
-            }
-        });
-    }
-    if let Ok(mut stream) = page.event_listener::<EventLoadingFailed>().await {
-        tokio::spawn(async move {
-            while let Some(event) = stream.next().await {
-                buf.lock()
-                    .await
-                    .record_failure(&event.request_id.inner().to_string(), event.error_text.clone());
-            }
-        });
-    }
+        }
+    });
 }
 
 /// Trames WebSocket du serveur de développement (Vite, webpack) : voir hmr.rs.

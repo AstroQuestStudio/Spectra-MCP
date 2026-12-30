@@ -53,6 +53,8 @@ pub struct BrowserSession {
     agents: Mutex<HashMap<String, AgentSlot>>,
     /// Onglets créés par Spectra lui-même (jamais ceux de l'utilisateur) : seuls fermables d'office.
     opened: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Onglets ouverts par une page et déjà annoncés à l'agent.
+    announced: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Espace d'un agent dans un Chrome partagé : ses onglets (et seulement eux), son onglet actif à lui,
@@ -233,6 +235,7 @@ impl BrowserSession {
             frozen: std::sync::Mutex::new(std::collections::HashSet::new()),
             agents: Mutex::new(HashMap::new()),
             opened: std::sync::Mutex::new(std::collections::HashSet::new()),
+            announced: std::sync::Mutex::new(std::collections::HashSet::new()),
         }))
     }
 
@@ -700,6 +703,41 @@ impl BrowserSession {
         Ok(id)
     }
 
+    /// Onglets que la page `opener` vient d'ouvrir (lien `target=_blank`, `window.open`), annoncés une fois :
+    /// `(id, adresse)`. Ils rejoignent le périmètre de l'agent dont la page les a ouverts ; sans cela, ils
+    /// tombaient dans la session principale, hors de sa portée. Le lien d'ouverture vient de Chrome : un
+    /// onglet ouvert au même moment par l'utilisateur n'est jamais pris.
+    pub async fn take_popups(&self, agent: Option<&str>, opener: &str) -> Vec<(String, String)> {
+        let pages: Vec<Page> = {
+            let d = self.driver.lock().await;
+            d.pages().await.unwrap_or_default()
+        };
+        let fresh: Vec<Page> = pages
+            .into_iter()
+            .filter(|p| p.opener_id().as_ref().is_some_and(|o| o.inner() == opener))
+            .filter(|p| self.announced.lock().map(|mut a| a.insert(p.target_id().inner().to_string())).unwrap_or(false))
+            .collect();
+        if fresh.is_empty() {
+            return Vec::new();
+        }
+        for p in &fresh {
+            launcher::claim_tab(&self.profile_dir, p.target_id().inner());
+        }
+        self.sync_pages().await;
+        let mut out = Vec::new();
+        for p in fresh {
+            let id = format!("p{}", p.target_id().inner());
+            if let Some(a) = agent {
+                if let Some(s) = self.agents.lock().await.get_mut(a) {
+                    s.pages.insert(id.clone());
+                }
+            }
+            self.touch(&id);
+            out.push((id, p.url().await.ok().flatten().unwrap_or_default()));
+        }
+        out
+    }
+
     /// Ferme un onglet précis. Si c'était l'onglet actif de son périmètre, le prochain appel en
     /// adoptera un autre (ou en créera un).
     pub async fn close_page(&self, page_id: &str) -> Result<()> {
@@ -779,6 +817,9 @@ impl BrowserSession {
                 o.remove(&id);
             }
             if let Some(t) = id.strip_prefix('p') {
+                if let Ok(mut a) = self.announced.lock() {
+                    a.remove(t);
+                }
                 release_page_state(t).await;
                 launcher::drop_tab_entries(&self.profile_dir, &[t.to_string()]);
             }

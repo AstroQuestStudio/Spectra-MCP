@@ -33,9 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, suites: "smoke security agents lifecycle identity" }
-          - { os: macos-latest, suites: "lifecycle identity" }
-          - { os: windows-latest, suites: "lifecycle identity" }
+          - { os: ubuntu-latest, suites: "smoke security agents lifecycle identity effects" }
+          - { os: macos-latest, suites: "lifecycle identity effects" }
+          - { os: windows-latest, suites: "lifecycle identity effects" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:

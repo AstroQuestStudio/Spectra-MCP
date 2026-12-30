@@ -963,6 +963,88 @@ pub fn find(nodes: &[RawAxNode], refs: &mut PageRefs, query: &str, limit: usize,
     hits
 }
 
+/// Éléments actionnables dont le libellé est EXACTEMENT `label` (casse, accents et ponctuation finale
+/// ignorés). « contexte > libellé » départage des homonymes ; « bouton Valider » précise la nature.
+/// Une modale ouverte l'emporte sur la page qu'elle recouvre. À défaut d'élément actionnable, un titre.
+pub fn exact(nodes: &[RawAxNode], label: &str, roles: &[&str]) -> Vec<Hit> {
+    let by_id = index(nodes);
+    let probe = Ctx {
+        by_id: &by_id,
+        refs: &mut PageRefs::default(),
+        p: P::for_level(Mode::Smart, 0),
+        out: Vec::new(),
+        run: Vec::new(),
+        prefix: String::new(),
+        indent: 0,
+        dry: true,
+        folded: false,
+    };
+    let key = |s: &str| norm(&clean(s)).trim_end_matches([' ', '*', ':', '…', '.']).trim().to_string();
+    let ancestors = |n: &RawAxNode| {
+        let mut ids = std::collections::HashSet::new();
+        let mut cur = n.parent_id.clone();
+        while let Some(p) = cur.as_deref().and_then(|p| by_id.get(p)) {
+            if !ids.insert(p.node_id.clone()) {
+                break;
+            }
+            cur = p.parent_id.clone();
+        }
+        ids
+    };
+    let modal = pick_root(nodes, &by_id, Mode::Smart, None).filter(|(_, m)| *m).map(|(n, _)| n.node_id.clone());
+    let search = |name: &str, ctx: Option<&str>, allowed: &dyn Fn(&str) -> bool| -> Vec<Hit> {
+        let want = key(name);
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<(&RawAxNode, String, String)> = Vec::new();
+        for n in nodes.iter().filter(|n| !n.ignored && n.backend_dom_node_id.is_some() && allowed(&n.role)) {
+            let mut nm = clean(&n.name);
+            if nm.is_empty() {
+                probe.text_of(n, &mut nm, 0);
+                nm = clean(&nm);
+            }
+            if key(&nm) != want {
+                continue;
+            }
+            let c = context_of(&by_id, &probe, n).unwrap_or_default();
+            if ctx.map_or(true, |x| norm(&c).contains(&norm(x))) {
+                found.push((n, nm, c));
+            }
+        }
+        // un lien qui enveloppe un bouton de même nom : une seule cible, la plus précise
+        let over: std::collections::HashSet<String> = found.iter().flat_map(|(n, _, _)| ancestors(n)).collect();
+        found.retain(|(n, _, _)| !over.contains(&n.node_id));
+        if let Some(m) = &modal {
+            if found.iter().any(|(n, _, _)| ancestors(n).contains(m)) {
+                found.retain(|(n, _, _)| ancestors(n).contains(m));
+            }
+        }
+        found
+            .into_iter()
+            .map(|(n, name, ctx)| Hit { text: String::new(), name, backend: n.backend_dom_node_id.unwrap_or_default(), role: n.role.clone(), ctx, checked: n.state_flags.contains(&"checked") })
+            .collect()
+    };
+    let ui = |r: &str| is_ui(r) && (roles.is_empty() || roles.contains(&r));
+    let mut hits = search(label, None, &ui);
+    if hits.is_empty() {
+        if let Some((c, n)) = label.rsplit_once('>') {
+            hits = search(n, Some(c.trim()), &ui);
+        }
+    }
+    if hits.is_empty() {
+        if let Some((kind, rest)) = label.trim().split_once(' ') {
+            if let Some(of_kind) = role_alias(&norm(kind)) {
+                hits = search(rest, None, &|r: &str| ui(r) && of_kind.contains(&r));
+            }
+        }
+    }
+    if hits.is_empty() && roles.is_empty() {
+        hits = search(label, None, &|r: &str| r == "heading");
+    }
+    hits
+}
+
 /// Localisateur durable d'un élément : (rôle, nom, contexte). Contrairement à une ref,
 /// il survit à un rechargement de page ; c'est ce que les recettes enregistrent.
 pub fn locator_of(nodes: &[RawAxNode], backend: i64) -> Option<(String, String, String)> {
@@ -1156,6 +1238,29 @@ mod tests {
         let d = diff(&a.baseline, &c.baseline);
         assert!(d.contains("~ [e1 button Déconnexion]"), "{d}");
         assert!(d.contains("avant: [e1 button Connexion]"), "{d}");
+    }
+
+    #[test]
+    fn libelle_exact_jamais_devine() {
+        let mut b = sample();
+        for (id, role, name) in [("n40", "button", "Supprimer"), ("n41", "button", "Supprimer"), ("n42", "button", "Supprimer le compte"), ("n43", "textbox", "E-mail *")] {
+            b.add(id, Some("n1"), role, name, &[]);
+        }
+        let got = |l: &str, r: &[&str]| exact(&b.nodes, l, r).into_iter().map(|h| h.backend).collect::<Vec<_>>();
+        assert_eq!(got("connexion", &[]), [1003]);
+        assert_eq!(got("bouton Connexion", &[]), [1003]);
+        assert_eq!(got("lien Connexion", &[]), Vec::<i64>::new());
+        assert_eq!(got("e-mail", crate::TEXT_ROLES), [1043]);
+        assert_eq!(got("Supprimer", &[]).len(), 2, "homonymes : l'appelant doit refuser");
+        assert!(got("Supprimer le", &[]).is_empty(), "un début de libellé ne suffit pas");
+        assert_eq!(got("Mentions", &[]), got("footer > Mentions", &[]));
+        assert!(got("nav > Mentions", &[]).is_empty());
+        assert_eq!(got("Bienvenue", &[]), [1002], "titre, faute d'élément actionnable");
+        // la modale recouvre la page : son bouton l'emporte
+        b.add("n50", Some("n1"), "dialog", "Confirmer", &["n51"]);
+        b.add("n51", Some("n50"), "button", "Supprimer", &[]);
+        b.nodes[0].child_ids.push("n50".into());
+        assert_eq!(exact(&b.nodes, "Supprimer", &[]).into_iter().map(|h| h.backend).collect::<Vec<_>>(), [1051]);
     }
 
     #[test]
