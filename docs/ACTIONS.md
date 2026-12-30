@@ -21,7 +21,8 @@ ok click Enregistrer
   paramètres d'adresse (`?…`) ne sont jamais recopiés.
 - **`⏳`** : l'attente est plafonnée à `SPECTRA_ACTION_WAIT_MS` (4 000 ms par défaut, 0 pour ne pas attendre).
   Une adresse qui atteint le plafond n'est plus attendue sur cet onglet, mais reste signalée.
-- **`↗`** : onglet ouvert par la page. Il appartient à l'agent dont la page l'a ouvert.
+- **`↗`** : onglet ouvert par la page. Il appartient à l'agent dont la page l'a ouvert, qui reste sur sa page
+  tant qu'il ne le sélectionne pas.
 
 Limite : une requête lancée par une minuterie plus de 100 ms environ après l'action (recherche à la frappe) n'est
 pas attendue si l'action a déjà changé la page. Utiliser `browser_wait_for`.

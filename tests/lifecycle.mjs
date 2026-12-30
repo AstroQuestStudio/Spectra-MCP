@@ -3,7 +3,7 @@
 // Usage : node tests/lifecycle.mjs   (SPECTRA_EXE pour cibler un binaire)
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -32,7 +32,7 @@ if (LINUX) {
 }
 if (!WIN) {
   console.log('\n=== Chrome qui meurt au lancement ===');
-  const c = await start('life-broken', { SPECTRA_CHROME_PATH: '/bin/false' });
+  const c = await start('life-broken', { SPECTRA_CHROME_PATH: LINUX ? '/bin/false' : '/usr/bin/false' });
   const t = Date.now();
   const r = String(await c.callTool('browser_launch', { headless: true }));
   assert(r.startsWith('ERR') && r.includes('arrêté dès le lancement') && Date.now() - t < 4000, `erreur immédiate et explicite (${Date.now() - t} ms, 20 s avant)`, r.slice(0, 200));
@@ -64,6 +64,27 @@ console.log('\n=== deux projets qui dérivent le même port, lancés ensemble ==
   assert(l.status === 'ok' && m.status === 'ok' && l.port !== m.port && l.profile_dir !== m.profile_dir, 'chacun a SON Chrome (échec avant)', { l, m });
   await Promise.all([a, b].map((c) => c.callTool('browser_sessions', { action: 'close_all' })));
   a.close(); b.close();
+}
+
+if (LINUX) {
+  // 127.0.0.1 pris entre-temps : Chrome écoute sur [::1] avec le MÊME numéro. S'y fier rattacherait le
+  // prochain agent au Chrome d'un autre projet. Simulé, pour ne pas dépendre de l'IPv6 de la machine.
+  console.log('\n=== repli de Chrome sur IPv6 ===');
+  const probe = await start('life-v6-probe'), r = await probe.callTool('browser_launch', { headless: true });
+  const real = readlinkSync(`/proc/${readFileSync(path.join(r.profile_dir, 'chrome.pid'), 'utf8').trim()}/exe`);
+  await probe.callTool('browser_sessions', { action: 'close_all' });
+  probe.close();
+  const fake = path.join(home, 'chrome-v6.sh');
+  writeFileSync(fake, `#!/bin/bash
+for a in "$@"; do case "$a" in --remote-debugging-port=0) auto=1;; --remote-debugging-port=*) port=\${a#*=};; esac; done
+[ -n "$auto" ] && exec '${real}' $([ "$(id -u)" = 0 ] && echo --no-sandbox) "$@"
+echo "DevTools listening on ws://[::1]:$port/devtools/browser/x" >&2
+while :; do sleep 0.2; done
+`, { mode: 0o755 });
+  const c = await start('life-v6', { SPECTRA_CHROME_PATH: fake }), l = await c.callTool('browser_launch', { headless: true });
+  assert(l.status === 'ok' && l.port !== derived('life-v6') && await answers(l.port), 'Chrome relancé sur un port à lui, en 127.0.0.1', l);
+  await c.callTool('browser_sessions', { action: 'close_all' });
+  c.close();
 }
 
 console.log('\n=== départ du client ===');

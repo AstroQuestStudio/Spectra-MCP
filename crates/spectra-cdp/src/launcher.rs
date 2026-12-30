@@ -594,6 +594,12 @@ fn port_of(ws_url: &str) -> Option<u16> {
     url::Url::parse(ws_url).ok()?.port()
 }
 
+/// Quand 127.0.0.1 est pris, Chrome sans fenêtre écoute sur `[::1]` avec le MÊME numéro de port. On ne retient
+/// que le numéro : le prochain agent se rattacherait à 127.0.0.1, donc au Chrome d'un autre projet.
+fn on_ipv4_loopback(ws_url: &str) -> bool {
+    url::Url::parse(ws_url).is_ok_and(|u| u.host_str() == Some("127.0.0.1"))
+}
+
 /// Lance Chrome comme process DÉTACHÉ du cycle de vie de ce process Rust, se
 /// connecte via CDP, et retourne un `Browser` obtenu par `connect()` (jamais
 /// `launch()`) — voir le module doc du registre de sessions plus haut pour
@@ -767,6 +773,10 @@ async fn spawn_chrome(
     let mut port_taken = false;
     let outcome = loop {
         match tokio::time::timeout(Duration::from_millis(100), says.recv()).await {
+            Ok(Some(ChromeSays::Listening(url))) if port != 0 && !on_ipv4_loopback(&url) => {
+                port_taken = true;
+                break Err(format!("le port {port} vient d'être pris : Chrome s'est rabattu sur {url}"));
+            }
             Ok(Some(ChromeSays::Listening(url))) => break Ok(url),
             Ok(Some(ChromeSays::PortTaken)) => {
                 port_taken = true;
@@ -948,6 +958,13 @@ mod tests {
     #[test]
     fn current_process_is_alive() {
         assert!(process_alive(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn repli_ipv6_de_chrome_reconnu() {
+        assert!(on_ipv4_loopback("ws://127.0.0.1:9292/devtools/browser/x"));
+        assert!(!on_ipv4_loopback("ws://[::1]:9292/devtools/browser/x"));
+        assert!(!on_ipv4_loopback(""));
     }
 
     #[test]

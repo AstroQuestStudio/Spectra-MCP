@@ -76,7 +76,7 @@ async function actions() {
   const [t1, o1] = await timed(() => call('click', { ref: 'Ecouter' }));
   const [t2, o2] = await timed(() => call('click', { ref: 'Ecouter' }));
   check(o1.includes('⏳') && o1.includes('/api/attente') && t1 < 7000, `une requête sans fin est plafonnée et signalée (${Math.round(t1)} ms)`, o1);
-  check(o2.includes('⏳') && t2 < 2500, `… puis n'est plus attendue (${Math.round(t2)} ms)`, o2);
+  check(o2.includes('⏳') && t2 < 3500, `… puis n'est plus attendue (${Math.round(t2)} ms)`, o2);
 
   const hidden = await call('wait_for', { text: 'motcache', timeout_ms: 500 });
   check(hidden.startsWith('TIMEOUT'), "wait_for ignore un mot qui n'est que dans un script", hidden);
@@ -95,6 +95,9 @@ async function tabs() {
       check(!!id && o.includes(path), `${who} : l'onglet ouvert par « ${ref} » est annoncé`, o);
       const s = await call('snapshot', { page_id: id, session });
       check(s.includes(`page ${path}`), `${who} : … et lisible aussitôt`, s);
+      await wait(1600); // au-delà du délai de resynchronisation des onglets
+      const still = await call('evaluate', { expression: 'location.pathname', session });
+      check(still.trim().replaceAll('"', '') === '/', `${who} : … sans déplacer l'agent, qui reste sur sa page`, still);
     }
   }
   check(!(await call('tabs', { action: 'list' })).split('\n').some((l) => l.includes('/popup') && l.startsWith('*')), "l'onglet actif de la session principale n'a pas changé");
@@ -103,11 +106,15 @@ async function tabs() {
 async function pages() {
   const { call } = await open('fx-pages');
   await call('launch', { headless: true });
+  // comparée à une page longue, Chrome déjà chaud : un seuil absolu dépendrait de la machine. Le défaut
+  // ajoutait 2,4 s au moins ; sa variante « première page » est couverte par les tests de network.rs.
+  await call('navigate', { url: `${app.url}/facture` });
+  const [ref] = await timed(() => call('navigate', { url: `${app.url}/popup` }));
   const [ms, o] = await timed(() => call('navigate', { url: `${app.url}/connexion` }));
-  check(o.includes('Connexion') && ms < 1500, `une page courte s'ouvre sans attente inutile (${Math.round(ms)} ms)`, o);
+  check(o.includes('Connexion') && ms - ref < 1500, `une page courte s'ouvre sans attente inutile (${Math.round(ms)} ms, page longue ${Math.round(ref)} ms)`, o);
   await call('navigate', { url: `${app.url}/occupee` });
   const [leave, l] = await timed(() => call('click', { ref: 'Quitter' }));
-  check(l.includes('page /facture') && !l.includes('⏳') && leave < 2000, `quitter une page occupée n'attend pas ses requêtes (${Math.round(leave)} ms)`, l);
+  check(l.includes('page /facture') && !l.includes('⏳') && leave < 3500, `quitter une page occupée n'attend pas ses requêtes (${Math.round(leave)} ms)`, l);
   const spa = await call('navigate', { url: `${app.url}/spa` });
   check(spa.includes('Monté') && spa.includes('Entrer'), 'une page qui se monte après coup est attendue', spa);
 

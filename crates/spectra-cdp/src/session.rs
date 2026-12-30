@@ -724,6 +724,14 @@ impl BrowserSession {
             launcher::claim_tab(&self.profile_dir, p.target_id().inner());
         }
         self.sync_pages().await;
+        // La session principale suit l'onglet affiché (`follow_user_tab`) : sans remettre la page de l'agent
+        // devant, l'action suivante viserait en silence l'onglet qui vient de s'ouvrir.
+        if agent.is_none() {
+            let page = self.pages.lock().await.get(&format!("p{opener}")).cloned();
+            if let Some(p) = page {
+                p.bring_to_front().await.ok();
+            }
+        }
         let mut out = Vec::new();
         for p in fresh {
             let id = format!("p{}", p.target_id().inner());
