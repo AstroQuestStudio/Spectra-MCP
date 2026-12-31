@@ -1,10 +1,10 @@
 use crate::console::{self, EntryExtra, EntryKind, SharedConsoleBuffer, StackFrame};
 use crate::network::{self, SharedNetworkBuffer};
 use chromiumoxide::cdp::browser_protocol::fetch::{
-    ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
+    ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused, FailRequestParams, HeaderEntry, RequestPattern,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
-    EnableParams as NetworkEnableParams, ErrorReason, EventLoadingFailed, EventRequestWillBeSent, EventResponseReceived,
+    EnableParams as NetworkEnableParams, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
     EventWebSocketFrameReceived, ResourceType,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
@@ -211,50 +211,55 @@ async fn install_vitals_observer(page: &Page) {
     page.evaluate_on_new_document(VITALS_SCRIPT).await.ok();
 }
 
+/// Une seule tâche, requêtes d'abord : Chrome annonce toujours une requête avant sa réponse, mais des tâches
+/// séparées pouvaient traiter la fin avant le début, et la requête restait « en cours » pour toujours.
 async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
-    if let Ok(mut stream) = page.event_listener::<EventRequestWillBeSent>().await {
-        let buf = buf.clone();
-        tokio::spawn(async move {
-            while let Some(event) = stream.next().await {
-                let long_lived = matches!(
-                    event.r#type,
-                    Some(chromiumoxide::cdp::browser_protocol::network::ResourceType::WebSocket)
-                        | Some(chromiumoxide::cdp::browser_protocol::network::ResourceType::EventSource)
-                );
-                buf.lock().await.record_request(
-                    event.request_id.inner().to_string(),
-                    event.request.url.clone(),
-                    event.request.method.clone(),
-                    long_lived,
-                    event.request.headers.inner().clone(),
-                    event.r#type.as_ref().map(|t| format!("{t:?}")),
-                );
+    let (Ok(mut sent), Ok(mut received), Ok(mut finished), Ok(mut failed)) = (
+        page.event_listener::<EventRequestWillBeSent>().await,
+        page.event_listener::<EventResponseReceived>().await,
+        page.event_listener::<EventLoadingFinished>().await,
+        page.event_listener::<EventLoadingFailed>().await,
+    ) else {
+        return;
+    };
+    // la frame principale d'un onglet porte l'identifiant de sa cible
+    let main_frame = page.target_id().inner().to_string();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                Some(event) = sent.next() => {
+                    let long_lived = matches!(event.r#type, Some(ResourceType::WebSocket) | Some(ResourceType::EventSource));
+                    buf.lock().await.record_request(
+                        event.request_id.inner().to_string(),
+                        event.request.url.clone(),
+                        event.request.method.clone(),
+                        long_lived,
+                        event.request.headers.inner().clone(),
+                        event.r#type.as_ref().map(|t| format!("{t:?}")),
+                        event.loader_id.inner().to_string(),
+                    );
+                }
+                Some(event) = received.next() => {
+                    let mut b = buf.lock().await;
+                    b.record_response(
+                        event.request_id.inner(),
+                        event.response.status as u16,
+                        event.response.status_text.clone(),
+                        event.response.headers.inner().clone(),
+                        Some(event.response.mime_type.clone()),
+                    );
+                    let main = event.r#type == ResourceType::Document && event.frame_id.as_ref().is_some_and(|f| f.inner() == &main_frame);
+                    if main {
+                        b.abandon_others(event.loader_id.inner());
+                    }
+                }
+                Some(event) = finished.next() => buf.lock().await.record_finished(event.request_id.inner()),
+                Some(event) = failed.next() => buf.lock().await.record_failure(event.request_id.inner(), event.error_text.clone()),
+                else => break,
             }
-        });
-    }
-    if let Ok(mut stream) = page.event_listener::<EventResponseReceived>().await {
-        let buf = buf.clone();
-        tokio::spawn(async move {
-            while let Some(event) = stream.next().await {
-                buf.lock().await.record_response(
-                    &event.request_id.inner().to_string(),
-                    event.response.status as u16,
-                    event.response.status_text.clone(),
-                    event.response.headers.inner().clone(),
-                    Some(event.response.mime_type.clone()),
-                );
-            }
-        });
-    }
-    if let Ok(mut stream) = page.event_listener::<EventLoadingFailed>().await {
-        tokio::spawn(async move {
-            while let Some(event) = stream.next().await {
-                buf.lock()
-                    .await
-                    .record_failure(&event.request_id.inner().to_string(), event.error_text.clone());
-            }
-        });
-    }
+        }
+    });
 }
 
 /// Trames WebSocket du serveur de développement (Vite, webpack) : voir hmr.rs.
@@ -365,6 +370,30 @@ fn is_local_content(url: &str) -> bool {
     u.starts_with("data:") || u.starts_with("blob:") || u.starts_with("about:") || u.starts_with("filesystem:")
 }
 
+/// En-têtes signés d'une navigation, si le propriétaire a configuré une identité. Document principal
+/// seulement : une iframe (publicité, mesure d'audience) n'a pas à savoir quel agent visite la page. Chaque
+/// saut de redirection repasse ici et reçoit une signature liée à SON hôte.
+fn signed_headers(event: &EventRequestPaused, target: &str) -> Option<Vec<HeaderEntry>> {
+    let id = crate::identity::global()?;
+    if event.resource_type != ResourceType::Document || event.frame_id.inner() != target {
+        return None;
+    }
+    let added = id.request_headers(&event.request.url)?;
+    let is_ours = |k: &str| added.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+    // `headers` REMPLACE ceux de la requête : on repart donc de tous les en-têtes de Chrome.
+    let mut out: Vec<HeaderEntry> = event
+        .request
+        .headers
+        .inner()
+        .as_object()?
+        .iter()
+        .filter(|(k, _)| !is_ours(k))
+        .filter_map(|(k, v)| v.as_str().map(|v| HeaderEntry::new(k.clone(), v)))
+        .collect();
+    out.extend(added.iter().map(|(k, v)| HeaderEntry::new(*k, v.clone())));
+    Some(out)
+}
+
 /// Intercepte côté Chrome (`Fetch.requestPaused`) les requêtes de document — navigations, redirections à
 /// CHAQUE saut, iframes — (mode `documents`, défaut) ou toutes les requêtes (mode `all`) et refuse celles
 /// que la politique réseau interdit. Sans cela, Chrome contournerait tout contrôle fait avant `goto`.
@@ -372,12 +401,14 @@ async fn spawn_net_guard(page: &Page) {
     use crate::netpolicy::{global, guard_mode, GuardMode};
     let mode = guard_mode();
     let policy = global();
-    if mode == GuardMode::Off || policy.is_off() {
+    let enforce = mode != GuardMode::Off && !policy.is_off();
+    // La même interception sert à signer les navigations (identity.rs) : active même si le garde est coupé.
+    if !enforce && crate::identity::global().is_none() {
         return;
     }
     let pattern = RequestPattern {
         url_pattern: Some("*".to_string()),
-        resource_type: if mode == GuardMode::Documents { Some(ResourceType::Document) } else { None },
+        resource_type: if mode == GuardMode::All { None } else { Some(ResourceType::Document) },
         request_stage: None,
     };
     if page.execute(FetchEnableParams { patterns: Some(vec![pattern]), handle_auth_requests: None }).await.is_err() {
@@ -392,10 +423,12 @@ async fn spawn_net_guard(page: &Page) {
                 // une tâche par requête : une résolution DNS lente ne doit pas figer les autres
                 tokio::spawn(async move {
                     let url = event.request.url.clone();
-                    let verdict = if is_local_content(&url) { Ok(()) } else { global().check(&url).await };
+                    let verdict = if !enforce || is_local_content(&url) { Ok(()) } else { global().check(&url).await };
                     match verdict {
                         Ok(()) => {
-                            let _ = page.execute(ContinueRequestParams::new(event.request_id.clone())).await;
+                            let mut go = ContinueRequestParams::new(event.request_id.clone());
+                            go.headers = signed_headers(&event, &target);
+                            let _ = page.execute(go).await;
                         }
                         Err(reason) => {
                             record_blocked(&target, &url, &reason);

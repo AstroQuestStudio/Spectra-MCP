@@ -29,3 +29,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # analyse d'URL pour la politique réseau (déjà dans l'arbre via chromiumoxide ; MIT/Apache-2.0)
 url = "2"
+# signature Ed25519 des requêtes (déjà dans l'arbre via rustls ; Apache-2.0/ISC)
+ring = "0.17"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

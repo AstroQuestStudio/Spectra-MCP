@@ -6,5 +6,6 @@ pub mod rec;
 pub mod server;
 pub mod recipe;
 pub mod scope;
+pub mod toolset;
 
 pub use server::SpectraTools;

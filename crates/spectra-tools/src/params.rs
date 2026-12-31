@@ -62,7 +62,7 @@ pub struct NavigateParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RefParams {
-    #[schemars(description = "Ref (ex: e12)")]
+    #[schemars(description = "Ref (e12) ou libellé exact (Valider ; « Ligne 3 > Supprimer » si répété)")]
     pub r#ref: String,
     #[schemars(skip)]
     pub project: Option<String>,
@@ -79,6 +79,7 @@ pub struct RefParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TypeParams {
+    #[schemars(description = "Ref ou libellé exact du champ")]
     pub r#ref: String,
     #[schemars(description = "Texte à saisir")]
     pub text: String,
@@ -376,11 +377,12 @@ pub struct ReportParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SequenceAction {
-    #[schemars(description = "click | type | select_option | hover | press")]
+    #[schemars(description = "click | type | select_option | hover | press | wait")]
     pub op: String,
-    #[schemars(description = "Ref (inutile pour press sans focus)")]
+    #[serde(default)]
+    #[schemars(description = "Ref ou libellé exact, même d'un élément qui n'apparaîtra qu'après l'étape précédente (inutile pour press, wait)")]
     pub r#ref: String,
-    #[schemars(description = "Texte (type), option (select_option), touche (press)")]
+    #[schemars(description = "Texte (type), option (select_option), touche (press), texte attendu (wait)")]
     pub value: Option<String>,
     #[schemars(skip)]
     pub on_error: Option<String>,

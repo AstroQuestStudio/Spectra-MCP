@@ -5,12 +5,64 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --locked
       - run: cargo test --workspace --locked
+
+  # Vrai Chrome, vrai protocole MCP, sur les trois systèmes pour le cycle de vie des processus.
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, suites: "smoke security agents lifecycle identity effects" }
+          - { os: macos-latest, suites: "lifecycle identity effects" }
+          - { os: windows-latest, suites: "lifecycle identity effects" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --release --locked -p spectra-server
+      - run: |
+          status=0
+          for s in ${{ matrix.suites }}; do
+            echo "::group::$s"; node "tests/$s.mjs" || { status=1; echo "::error::suite $s en échec"; }; echo "::endgroup::"
+          done
+          exit $status
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: docker build -t spectra .
+      - run: node tests/container.mjs spectra

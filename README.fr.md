@@ -20,7 +20,7 @@ Voir [`docs/COMPARISON.md`](docs/COMPARISON.md) pour le comparatif chiffré face
 
 ### Prérequis
 
-- Rust (édition 2021, toolchain stable) — `rustup` avec target `x86_64-pc-windows-msvc`
+- Rust (édition 2021, toolchain stable). Sur Windows, utiliser la target `x86_64-pc-windows-msvc` ; sur macOS, installer les outils Xcode (`xcode-select --install`).
 - Sur Windows : Visual Studio Build Tools avec le workload **Desktop development with C++** (le compilateur MSVC) **et** le composant **Windows SDK — Desktop C++ x64/x86** (contient `kernel32.lib` et les autres bibliothèques Win32 ; souvent absent d'une installation minimale des Build Tools, à ajouter explicitement)
 - Node.js **22+** dans le PATH (uniquement nécessaire pour `browser_run_recipe`, dégrade gracieusement si absent) — le runtime des recipes (`recipe-runner.mjs`) utilise le `WebSocket` global natif de Node, stable seulement depuis la version 22 ; sur une version antérieure, `browser_run_recipe` échouerait avec `WebSocket is not defined`
 - Google Chrome installé (détecté automatiquement dans les emplacements standards)
@@ -33,7 +33,7 @@ cargo build --release
 
 Le profil `release` utilise `lto = "thin"` plutôt que `lto = true` (fat LTO) — le LTO complet a fait planter LLVM par manque de mémoire sur une machine de développement standard pendant la mise au point de ce projet ; `thin` capture l'essentiel du gain de performance sans ce risque.
 
-Le binaire final se trouve dans `target/release/spectra-server.exe`.
+Le binaire final se trouve dans `target/release/spectra-server.exe` sur Windows, ou `target/release/spectra-server` sur macOS/Linux.
 
 ### Installation permanente
 
@@ -41,6 +41,38 @@ Le binaire final se trouve dans `target/release/spectra-server.exe`.
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.spectra\bin"
 Copy-Item "target\release\spectra-server.exe" "$env:USERPROFILE\.spectra\bin\spectra-server.exe"
 ```
+
+Sur macOS/Linux :
+
+```sh
+mkdir -p "$HOME/.spectra/bin"
+cp target/release/spectra-server "$HOME/.spectra/bin/spectra-server"
+```
+
+Les profils et le runtime des recipes sont stockés sous `%LOCALAPPDATA%\Spectra` sur Windows,
+`~/Library/Application Support/Spectra` sur macOS et `$XDG_DATA_HOME/Spectra`
+(par défaut `~/.local/share/Spectra`) sur Linux, jamais dans le dépôt source.
+
+Pour Codex, enregistrer le binaire installé (macOS/Linux) :
+
+```sh
+codex mcp add spectra -- "$HOME/.spectra/bin/spectra-server"
+```
+
+Node.js 22+ doit être dans le `PATH` du serveur MCP pour les recipes. Avec une
+installation Homebrew versionnée de Node, ajouter son répertoire `bin` à cet environnement.
+
+### Conteneur
+
+```bash
+docker build -t spectra .
+```
+
+```bash
+docker run --rm --security-opt seccomp=docker/seccomp-chrome.json spectra doctor
+```
+
+Non root, bac à sable de Chrome actif (pas de `--no-sandbox`), aucun port ouvert : le client MCP lui parle par stdio (`docker run -i`). Configuration durcie, volumes et écran virtuel : [`docs/CONTAINER.md`](docs/CONTAINER.md).
 
 ## Activation dans Claude Code
 
@@ -87,6 +119,11 @@ browser_sessions(action="close_all")
 | `SPECTRA_MINIMAL_CHROME` | Mettre à `0` pour désactiver les 7 flags de lancement additionnels (GPU, notifications, etc. — voir docs/COMPARISON.md, section V10) qui réduisent l'empreinte RAM de Chrome d'environ 4 %. Actifs par défaut |
 | `SPECTRA_WINDOW_SIZE` | Résolution fenêtre + viewport CDP, format `"1920x1080"` (défaut : `1920x1080`, 16:9 dense) |
 | `SPECTRA_PREWARM` | Mettre à `1` pour activer le pré-chauffage d'un Chrome dès le démarrage du serveur (TTL 20s si non consommé). Désactivé par défaut — aucun Chrome ne s'ouvre tant qu'un `browser_launch`/`browser_navigate` explicite n'est pas appelé |
+| `SPECTRA_HEADLESS` | Mettre à `1` pour ne jamais ouvrir de fenêtre. Sous Linux sans écran, Spectra passe seul en mode sans fenêtre (`headless` dans le résultat de `browser_launch` dit le mode réel) |
+| `SPECTRA_TOOLS` | Restreint les outils proposés à l'agent : `core`, des noms, ou des retraits (`-browser_evaluate`). Tous par défaut |
+| `SPECTRA_ACTION_WAIT_MS` | Attente maximale des requêtes déclenchées par une action (4000) |
+| `SPECTRA_NO_SANDBOX` | Mettre à `1` pour couper le bac à sable de Chrome là où l'hôte ne le permet pas. Pages de confiance seulement, voir [`docs/CONTAINER.md`](docs/CONTAINER.md) |
+| `SPECTRA_BOT_AUTH_AGENT` | Origine https qui publie la clé publique de l'agent : les navigations sont alors signées (Web Bot Auth). Désactivé par défaut. Voir [`docs/IDENTITY.md`](docs/IDENTITY.md), aussi pour les autres `SPECTRA_BOT_AUTH_*` |
 | `SPECTRA_STEALTH` | Mettre à `1` pour désactiver les signaux de détection d'automatisation les plus visibles côté page (`navigator.webdriver`, bannière "Chrome est contrôlé", GPU désactivé) — pour piloter un site tiers qui bloque les navigateurs automatisés détectés. Désactivé par défaut (`SPECTRA_MINIMAL_CHROME` reste le mode normal, optimisé perf plutôt que discrétion). Combiner avec `ctx.addInitScript()` côté recipe pour un script d'évasion JS plus poussé (masquer `navigator.plugins`, WebGL fingerprint, etc.) |
 | `SPECTRA_USER_AGENT` | User-agent custom (utile en mode stealth — un user-agent par défaut contenant `HeadlessChrome` est lui-même un signal de détection), sans effet si `SPECTRA_STEALTH` n'est pas activé |
 
@@ -99,13 +136,13 @@ browser_sessions(action="close_all")
 | `browser_launch` | Démarre ou rattache Chrome pour le projet courant |
 | `browser_snapshot` | Capture l'arbre d'accessibilité condensé (texte + refs `[eN]`, avec état `[disabled]`/`[checked]`/`[expanded]`/... quand présent). Avec `diff_only=true`, ne retourne qu'un résumé compact des nœuds ajoutés/retirés/modifiés depuis le précédent snapshot de cette page (diff structurel par `backendDOMNodeId`, pas par texte de ligne). Avec `check_a11y=true`, ajoute une liste `a11y_issues` de problèmes d'accessibilité basiques détectés. Avec `detail="compact"` ou `"refs_only"`, réduit la verbosité pour économiser des tokens (voir `docs/COMPARISON.md`, section V8) |
 | `browser_navigate` | Navigue vers une URL, attend le montage applicatif |
-| `browser_click` | Clique sur un élément référencé. Supporte `diff_only=true` |
+| `browser_click` | Clique sur une ref ou un libellé exact (`Valider`, `Ligne 3 > Supprimer`). Attend les requêtes déclenchées, puis renvoie le changement, les requêtes en échec, les exceptions et les onglets ouverts ([`docs/ACTIONS.md`](docs/ACTIONS.md)). Supporte `diff_only=true` |
 | `browser_type` | Saisit du texte, option de soumission (Entrée). Supporte `diff_only=true` |
 | `browser_fill_form` | Remplit plusieurs champs en un seul appel. Supporte `diff_only=true` |
 | `browser_select_option` | Sélectionne une option de `<select>`. Supporte `diff_only=true` |
 | `browser_hover` | Survole un élément. Supporte `diff_only=true` |
 | `browser_screenshot` | Capture image (réservé aux vérifications visuelles) |
-| `browser_wait_for` | Attend qu'un texte apparaisse et/ou qu'une ref désigne un élément réellement rendu (`DOM.getBoxModel` valide), avec timeout configurable |
+| `browser_wait_for` | Attend qu'un texte soit affiché et/ou qu'une ref désigne un élément réellement rendu (`DOM.getBoxModel` valide), avec timeout configurable |
 | `browser_console_messages` | Messages console dédupliqués, avec compteur |
 | `browser_network_requests` | Requêtes réseau groupées par domaine/statut |
 | `browser_network_request_detail` | Détail complet d'une requête (headers, statut) |
@@ -131,7 +168,7 @@ browser_sessions(action="close_all")
 | `browser_dialog` | Dialogue JavaScript en attente (`confirm`, `prompt`, `beforeunload`) : `status`, `accept`, `dismiss` (+ `text`). Jamais accepté d'office |
 | `browser_sessions` | `list`, `end` (ferme TA session d'agent), `close` (un projet), `close_all`, `gc` |
 | `browser_report` | Compile le journal de la session (navigations, actions, erreurs, dialogs) en un rapport structuré |
-| `browser_act_sequence` | Exécute une séquence d'actions (`click`/`type`/`select_option`/`hover`/`press`) en un seul appel, sans repasser par un tour de raisonnement entre chaque étape. Avec `diff_only=true`, ajoute un résumé compact du changement (capturé une fois, après la dernière étape) |
+| `browser_act_sequence` | Exécute une séquence d'actions (`click`/`type`/`select_option`/`hover`/`press`/`wait`) en un seul appel, sans repasser par un tour de raisonnement entre chaque étape. Un libellé peut viser un élément qui n'apparaît qu'après l'étape précédente. Avec `diff_only=true`, ajoute un résumé compact du changement (capturé une fois, après la dernière étape) |
 | `browser_storage_state` | Exporte (`action="export"`) ou réinjecte (`action="import"`) cookies + localStorage + sessionStorage de la page active — évite de rejouer un flow de login complet à chaque nouvelle session de test sur une appli authentifiée |
 | `browser_drag` | Glisse un élément (`from_ref`) vers un autre (`to_ref`) — réordonner une liste, déplacer une carte kanban. Mouvement de souris progressif (pas un téléportement) pour armer les capteurs de pointeur des librairies DnD JS (dnd-kit, react-dnd, sortablejs) |
 

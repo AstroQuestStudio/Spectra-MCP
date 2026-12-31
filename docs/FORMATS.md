@@ -117,3 +117,9 @@ Voir `DESIGN_REVIEW.md`.
 
 `tracked` compte les registres par page : il doit revenir à zéro quand les onglets sont fermés (preuve de
 non-fuite). `browser_sessions action=end session=<id>` rend `{ "ended", "tabs_closed", "tracked" }`.
+
+## `spectra.doctor/1` — `spectra-server doctor`
+
+`ok`, `version`, `platform`, `data_dir { path, writable }`, `chrome { product, headless, ready_ms, seen_by_sites { user_agent,
+webdriver } }` (ou `chrome { error }`), `sandbox`, `node`, `identity { configured, agent, keyid | error }`. `node` vaut `null` si Node
+est absent. Code de sortie : 0 si `ok`.

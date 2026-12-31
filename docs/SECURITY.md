@@ -34,7 +34,8 @@ Limite connue : le DNS de Chrome est indépendant du nôtre (réattribution DNS 
 revérifie chaque saut de redirection, pas chaque connexion TCP.
 
 ## Port de pilotage et rattachement
-Chrome est lancé avec `--remote-debugging-address=127.0.0.1` (jamais sur le réseau). En mode `auto`, Spectra ne
+Chrome est lancé avec `--remote-debugging-address=127.0.0.1` (jamais sur le réseau). Si le port du projet est déjà pris, Chrome
+en choisit un autre ; Spectra lit l'adresse annoncée par CE Chrome et ne peut donc pas se brancher sur un autre par erreur. En mode `auto`, Spectra ne
 s'attache qu'à un Chrome qu'**il** a lancé pour ce projet ; un autre Chrome qui répond sur le même port n'est
 piloté que sur ordre explicite `mode=attach` (ou `SPECTRA_ATTACH_ANY=1`). Chrome ne permet pas de jeton sur ce port.
 

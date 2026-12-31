@@ -37,6 +37,12 @@ impl Scoped {
         self.session.with_page_as(self.agent(), page_id, f).await
     }
 
+    /// Lignes annonçant les onglets que l'action vient d'ouvrir (vide sinon).
+    pub async fn popup_lines(&self, opener: &str) -> String {
+        let tabs = self.session.take_popups(self.agent(), opener).await;
+        tabs.iter().map(|(id, url)| format!("\n↗ nouvel onglet {id} {url} — browser_tabs action=select page_id={id}")).collect()
+    }
+
     pub async fn describe_pages(&self) -> Vec<TabInfo> {
         self.session.describe_pages_for(self.agent()).await
     }

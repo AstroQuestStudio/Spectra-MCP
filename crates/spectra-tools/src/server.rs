@@ -6,6 +6,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ServerCapabilities, ServerInfo};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use spectra_cdp::effects;
 use spectra_cdp::launcher::LaunchMode;
 use spectra_cdp::BrowserSession;
 use std::collections::HashMap;
@@ -246,9 +247,10 @@ impl SpectraTools {
 
     /// Lâche toutes les sessions Chrome de CE process (le dernier à se détacher d'un profil ferme son Chrome).
     pub async fn shutdown(&self) {
-        self.sessions.lock().await.clear();
+        let mut all: Vec<Arc<BrowserSession>> = self.sessions.lock().await.drain().map(|(_, s)| s).collect();
         self.agents.lock().await.clear();
-        *self.warm_slot.lock().await = None;
+        all.extend(self.warm_slot.lock().await.take().map(|(_, s)| s));
+        futures::future::join_all(all.into_iter().map(BrowserSession::close)).await;
     }
 
     /// Ferme la session d'un agent (onglets, contexte isolé, journaux) et l'oublie. Appel explicite de
@@ -393,6 +395,7 @@ impl SpectraTools {
                     "status": "ok",
                     "session": agent,
                     "port": session.port,
+                    "headless": session.is_headless(),
                     "profile_dir": session.profile_dir.to_string_lossy(),
                     "attached_existing": session.was_attached_not_spawned(),
                     "pages": pages,
@@ -457,10 +460,13 @@ impl SpectraTools {
         let nav_target_in = nav_target.clone();
 
         let rec_url = p.url.clone();
+        let wall: Arc<Mutex<Option<spectra_cdp::walls::Wall>>> = Arc::new(Mutex::new(None));
+        let wall_in = wall.clone();
         let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slow_in = slow.clone();
         let out = self.with_session_and_page(p.project.clone(), p.session.clone(), p.page_id.clone(), move |page| async move {
             let slow = slow_in;
+            let nav_mark = effects::mark(&page).await;
             *nav_target_in.lock().await = Some(page.target_id().inner().to_string());
             match url.as_str() {
                 "back" | "forward" => {
@@ -508,10 +514,16 @@ impl SpectraTools {
                     if n >= 150 {
                         break;
                     }
+                    // page courte mais complète (connexion, confirmation) : du contenu, plus rien en vol, et
+                    // pas un contrôle anti-robot qui peut encore se lever seul
+                    if short_but_complete(&page, &nav_mark).await {
+                        break;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                     spectra_cdp::actions::settle(&page, 800).await;
                 }
             }
+            *wall_in.lock().await = spectra_cdp::walls::detect(&page).await;
             let (mode, max_chars) = detail.opts();
             spectra_cdp::snapshot::capture_page(&page, &spectra_cdp::snapshot::CaptureOpts { mode, max_chars, ..Default::default() })
                 .await
@@ -521,6 +533,7 @@ impl SpectraTools {
         if !out.starts_with("ERR") {
             self.rec_push(&project_key, crate::rec::Step { op: "nav".into(), url: Some(rec_url), ..Default::default() }).await;
         }
+        let wall_line = wall.lock().await.as_ref().map(|w| w.advice(spectra_cdp::identity::global().is_some()));
         // Redirection ou iframe refusée par le garde réseau pendant cette navigation : on le dit.
         let mut out = out;
         if let Some(t) = nav_target.lock().await.clone() {
@@ -530,13 +543,16 @@ impl SpectraTools {
                 out = format!("{}\n{out}", lines.join("\n"));
             }
         }
+        if let Some(l) = wall_line.filter(|_| !out.starts_with("ERR")) {
+            out = format!("{l}\n{out}");
+        }
         if slow.load(std::sync::atomic::Ordering::Relaxed) && !out.starts_with("ERR") {
             return format!("⚠ chargement non terminé après {} s : contenu partiel possible (browser_wait_for ou un nouvel appel pour la suite)\n{out}", nav_timeout_s());
         }
         out
     }
 
-    #[tool(description = "Clique sur [ref]. Renvoie les changements (diff).")]
+    #[tool(description = "Clique sur une ref ou un libellé exact. Attend l'effet (requêtes comprises) ; renvoie les changements (diff), les erreurs et les onglets ouverts.")]
     async fn browser_click(&self, Parameters(p): Parameters<RefParams>) -> String {
         let diff_only = p.diff_only.unwrap_or(p.detail.is_none());
         self.act_on_ref_named("click", None, p.project, p.session, p.page_id, &p.r#ref, diff_only, |page, backend_id| async move {
@@ -702,13 +718,18 @@ impl SpectraTools {
             Ok(session) => {
                 let res = session
                     .with_page(p.page_id.as_deref(), move |page| async move {
+                        let mark = effects::mark(&page).await;
                         spectra_cdp::actions::press_key(&page, &key, r.as_deref()).await?;
-                        spectra_cdp::actions::settle(&page, 700).await;
+                        effects::settle(&page, &mark).await;
                         let snap = spectra_cdp::snapshot::capture_with_diff(&page, diff).await?;
-                        Ok(format!("ok press {key}\n{}", snap.to_text()))
+                        let fx = effects::collect(&page, &mark).await.to_text();
+                        Ok((format!("ok press {key}\n{}{fx}", snap.to_text()), page.target_id().inner().to_string()))
                     })
                     .await;
-                res.unwrap_or_else(|e| error_json(&e))
+                match res {
+                    Ok((text, opener)) => text + &session.popup_lines(&opener).await,
+                    Err(e) => error_json(&e),
+                }
             }
             Err(e) => error_json(&e),
         };
@@ -1335,6 +1356,10 @@ impl SpectraTools {
 
     #[tool(description = "Exécute une recipe .mjs du projet (.spectra/recipes/).")]
     async fn browser_run_recipe(&self, Parameters(p): Parameters<RunRecipeParams>) -> String {
+        // nom vérifié AVANT d'ouvrir Chrome : un nom refusé ne doit rien lancer
+        if let Err(e) = spectra_cdp::names::validate_name(&p.recipe) {
+            return error_json(&anyhow::anyhow!("nom de recette invalide: {e}"));
+        }
         match self.session_for(Some(p.project.clone()), p.session.clone()).await {
             Ok(session) => match recipe::run(&session, &p.project, &p.recipe, p.args.clone()).await {
                 Ok(v) => v.to_string(),
@@ -1366,9 +1391,8 @@ impl SpectraTools {
                 };
                 let mut sessions = self.sessions.lock().await;
                 match sessions.remove(&project) {
-                    // Le Drop de BrowserSession (déclenché ici, dernière
-                    // référence lâchée) ferme le process Chrome spawn.
-                    Some(_) => {
+                    Some(s) => {
+                        s.close().await;
                         self.agents.lock().await.retain(|_, i| i.project != project);
                         serde_json::json!({ "closed": project }).to_string()
                     }
@@ -1377,15 +1401,16 @@ impl SpectraTools {
             }
             "close_all" => {
                 let mut sessions = self.sessions.lock().await;
-                let mut closed: Vec<String> = sessions.keys().cloned().collect();
-                sessions.clear();
+                let (mut closed, open): (Vec<String>, Vec<Arc<BrowserSession>>) = sessions.drain().unzip();
+                futures::future::join_all(open.into_iter().map(BrowserSession::close)).await;
                 self.agents.lock().await.clear();
                 // Le warm-up pré-chauffé (s'il n'a pas encore été consommé)
                 // est un Chrome vivant comme les autres — close_all doit
                 // aussi le fermer, sinon il pourrait survivre à une demande
                 // explicite de tout arrêter.
                 let mut warm = self.warm_slot.lock().await;
-                if let Some((warm_key, _)) = warm.take() {
+                if let Some((warm_key, s)) = warm.take() {
+                    s.close().await;
                     closed.push(format!("{warm_key} (warm-up)"));
                 }
                 serde_json::json!({ "closed": closed, "count": closed.len() }).to_string()
@@ -1633,25 +1658,27 @@ impl SpectraTools {
         let mut completed = Vec::new();
         let mut blocked_at: Option<serde_json::Value> = None;
         let page_id = p.page_id.clone();
+        let start = match session.with_page(page_id.as_deref(), |page| async move { Ok(effects::mark(&page).await) }).await {
+            Ok(m) => m,
+            Err(e) => return error_json(&e),
+        };
 
         for (idx, action) in p.actions.iter().enumerate() {
             let label = action.label.clone().unwrap_or_else(|| format!("step_{idx}"));
             let skip_on_error = action.on_error.as_deref() == Some("skip_and_continue");
 
-            let want_loc = self.is_recording(&project_key).await && action.op != "press";
+            let want_loc = self.is_recording(&project_key).await && !matches!(action.op.as_str(), "press" | "wait");
             let result = session
                 .with_page(page_id.as_deref(), {
                     let action = action.clone_for_exec();
                     move |page| async move {
+                        let id = if matches!(action.op.as_str(), "press" | "wait") { 0 } else { sequence_target(&page, &action, idx > 0).await? };
                         let loc = if want_loc {
-                            match spectra_cdp::resolve_ref(&page, &action.r#ref).await {
-                                Ok(id) => crate::rec::locator_for(&page, id).await,
-                                Err(_) => None,
-                            }
+                            crate::rec::locator_for(&page, id).await
                         } else {
                             None
                         };
-                        exec_sequence_action(&page, &action).await.map(|_| loc)
+                        exec_sequence_action(&page, &action, id).await.map(|_| loc)
                     }
                 })
                 .await;
@@ -1709,12 +1736,15 @@ impl SpectraTools {
         let diff = p.diff_only.unwrap_or(true);
         let snapshot = session
             .with_page(page_id.as_deref(), move |page| async move {
-                spectra_cdp::actions::settle(&page, 700).await;
-                spectra_cdp::snapshot::capture_with_diff(&page, diff).await
+                effects::settle(&page, &start).await;
+                let snap = spectra_cdp::snapshot::capture_with_diff(&page, diff).await?;
+                Ok((snap, effects::collect(&page, &start).await.to_text(), page.target_id().inner().to_string()))
             })
             .await;
-        if let Ok(snap) = snapshot {
+        if let Ok((snap, fx, opener)) = snapshot {
             out.push_str(&snap.to_text());
+            out.push_str(&fx);
+            out.push_str(&session.popup_lines(&opener).await);
         }
         out
     }
@@ -1736,13 +1766,54 @@ struct SequenceActionExec {
     value: Option<String>,
 }
 
-async fn exec_sequence_action(page: &chromiumoxide::page::Page, action: &SequenceActionExec) -> anyhow::Result<()> {
+/// Durée pendant laquelle une étape attend l'apparition de sa cible (ou de son texte).
+const SEQUENCE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Cible d'une étape. Un libellé peut désigner un élément que l'étape précédente fait apparaître : on
+/// l'attend. Une ref inconnue ou un libellé ambigu échouent tout de suite, attendre n'y changerait rien.
+async fn sequence_target(page: &chromiumoxide::page::Page, action: &SequenceActionExec, patient: bool) -> anyhow::Result<i64> {
+    let roles = match action.op.as_str() {
+        "type" => spectra_cdp::TEXT_ROLES,
+        "select_option" => spectra_cdp::SELECT_ROLES,
+        _ => &[],
+    };
+    let end = tokio::time::Instant::now() + SEQUENCE_WAIT;
+    loop {
+        match spectra_cdp::resolve_target(page, &action.r#ref, roles).await {
+            Err(e) if patient && e.to_string().starts_with("introuvable") && tokio::time::Instant::now() < end => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+async fn exec_sequence_action(page: &chromiumoxide::page::Page, action: &SequenceActionExec, backend_id: i64) -> anyhow::Result<()> {
+    let mark = effects::mark(page).await;
+    run_sequence_action(page, action, backend_id).await?;
+    // une saisie ou un survol ne change pas d'écran : pas d'attente entre deux champs
+    if matches!(action.op.as_str(), "click" | "press" | "select_option") {
+        effects::settle(page, &mark).await;
+    }
+    Ok(())
+}
+
+async fn run_sequence_action(page: &chromiumoxide::page::Page, action: &SequenceActionExec, backend_id: i64) -> anyhow::Result<()> {
+    if action.op == "wait" {
+        let text = action.value.clone().unwrap_or_default();
+        anyhow::ensure!(!text.trim().is_empty(), "wait nécessite value (texte attendu)");
+        let end = tokio::time::Instant::now() + SEQUENCE_WAIT;
+        while !spectra_cdp::actions::text_visible(page, &text).await {
+            anyhow::ensure!(tokio::time::Instant::now() < end, "texte « {text} » absent après {} s", SEQUENCE_WAIT.as_secs());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        return Ok(());
+    }
     if action.op == "press" {
         let key = action.value.clone().unwrap_or_default();
         let focus = if action.r#ref.trim().is_empty() { None } else { Some(action.r#ref.as_str()) };
         return spectra_cdp::actions::press_key(page, &key, focus).await;
     }
-    let backend_id = spectra_cdp::resolve_ref(page, &action.r#ref).await?;
     match action.op.as_str() {
         "click" => spectra_cdp::actions::click_backend_node(page, backend_id).await,
         "hover" => spectra_cdp::actions::hover_backend_node(page, backend_id).await,
@@ -1754,7 +1825,7 @@ async fn exec_sequence_action(page: &chromiumoxide::page::Page, action: &Sequenc
             let value = action.value.clone().unwrap_or_default();
             spectra_cdp::actions::select_option_backend_node(page, backend_id, &value).await
         }
-        other => anyhow::bail!("opération inconnue: '{other}' (click, type, select_option, hover, press)"),
+        other => anyhow::bail!("opération inconnue: '{other}' (click, type, select_option, hover, press, wait)"),
     }
 }
 
@@ -1765,6 +1836,9 @@ impl ServerHandler for SpectraTools {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         let name = request.name.to_string();
+        if !crate::toolset::enabled(&name) {
+            return Err(rmcp::ErrorData::invalid_params(format!("{name} est désactivé par SPECTRA_TOOLS"), None));
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let mut res = self.tool_router.call(tcc).await?;
         // coût de cette réponse
@@ -1802,7 +1876,7 @@ impl ServerHandler for SpectraTools {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(rmcp::model::ListToolsResult { tools: self.tool_router.list_all(), meta: None, next_cursor: None })
+        Ok(rmcp::model::ListToolsResult { tools: crate::toolset::listed(self.tool_router.list_all()), meta: None, next_cursor: None })
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
@@ -1815,7 +1889,8 @@ impl ServerHandler for SpectraTools {
                 "Spectra pilote Chrome (CDP). Économie de jetons : (1) browser_find pour cibler un élément, \
                  browser_snapshot pour l'état général, browser_read pour lire un article ; (2) les refs [eN] sont \
                  STABLES : une ref reste valable après une action, inutile de reprendre un snapshot ; (3) les actions \
-                 renvoient seulement les changements (diff) ; (4) browser_act_sequence enchaîne plusieurs actions ; \
+                 renvoient seulement les changements (diff) ; (4) les actions acceptent un LIBELLÉ exact à la place d'une ref (« Valider »), sans find préalable ; browser_act_sequence \
+                 joue un parcours entier en un appel, y compris sur des éléments qui n'apparaissent qu'en route ; ⚠ signale ce qu'une action a cassé ; \
                  (5) browser_screenshot seulement pour juger le visuel ; (6) formulaires/QCM : browser_fill_form accepte des LIBELLÉS (« Prénom », « Question > Option ») sans refs ; (7) browser_context dit où en est l'utilisateur (sélection, champ actif, dernier clic). PLUSIEURS AGENTS : passe `session=<ton id>` à browser_launch puis à chaque outil (tes onglets à toi seul) et termine par browser_sessions action=end ; un confirm/prompt/beforeunload n'est jamais accepté d'office : browser_dialog. Le réseau interne (localhost, 10/8, 192.168/16, 169.254/16, file:) est refusé sauf liste du propriétaire (SPECTRA_ALLOW_HOSTS)."
                     .into(),
             ),
@@ -1843,14 +1918,6 @@ impl SpectraTools {
         }
     }
 
-    async fn act_on_ref<F, Fut>(&self, project: Option<String>, session: Option<String>, page_id: Option<String>, r: &str, diff_only: bool, f: F) -> String
-    where
-        F: FnOnce(chromiumoxide::page::Page, i64) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<()>>,
-    {
-        self.act_on_ref_named("action", None, project, session, page_id, r, diff_only, f).await
-    }
-
     async fn act_on_ref_named<F, Fut>(
         &self,
         op_name: &str,
@@ -1872,32 +1939,39 @@ impl SpectraTools {
         let project_key = self.resolve_project_key(project.clone()).await;
         let recording = self.is_recording(&project_key).await;
         let op_for_closure = op_name.clone();
+        let roles: &'static [&'static str] = match op_name.as_str() {
+            "type" => spectra_cdp::TEXT_ROLES,
+            "select" => spectra_cdp::SELECT_ROLES,
+            _ => &[],
+        };
         match self.session_for(project, session).await {
             Ok(session) => {
                 let result = session
                     .with_page(page_id.as_deref(), move |page| async move {
-                        let backend_id = spectra_cdp::resolve_ref(&page, &r_for_page).await?;
+                        let backend_id = spectra_cdp::resolve_target(&page, &r_for_page, roles).await?;
                         // localisateur AVANT l'action (le clic peut faire disparaître l'élément)
                         let loc = if recording { crate::rec::locator_for(&page, backend_id).await } else { None };
+                        let mark = effects::mark(&page).await;
                         f(page.clone(), backend_id).await?;
-                        spectra_cdp::actions::settle(&page, 700).await;
+                        effects::settle(&page, &mark).await;
                         let mut snap = spectra_cdp::snapshot::capture_with_diff(&page, diff_only).await?;
                         // animation ou requête qui répond après coup : « aucun changement » est
                         // revérifié une fois, sinon l'effet serait attribué à l'action suivante
                         if diff_only && snap.is_diff && snap.text.starts_with("= aucun") && matches!(op_for_closure.as_str(), "click" | "type" | "select") {
-                            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-                            spectra_cdp::actions::settle(&page, 500).await;
+                            effects::wait_change(&page, 450).await;
+                            effects::settle(&page, &mark).await;
                             let again = spectra_cdp::snapshot::capture_with_diff(&page, true).await?;
                             if !again.text.starts_with("= aucun") {
                                 snap = again;
                             }
                         }
-                        Ok((snap, loc))
+                        let fx = effects::collect(&page, &mark).await.to_text();
+                        Ok((snap, loc, fx, page.target_id().inner().to_string()))
                     })
                     .await;
                 let ledger = spectra_cdp::ledger::ledger_for(&project_key).await;
                 match result {
-                    Ok((snapshot, loc)) => {
+                    Ok((snapshot, loc, fx, opener)) => {
                         ledger.lock().await.record_action(op_name.clone(), r_for_ledger.clone(), true);
                         if let Some(t) = loc {
                             let op = match op_name.as_str() {
@@ -1911,7 +1985,8 @@ impl SpectraTools {
                                 self.rec_push(&project_key, crate::rec::Step { op: op.into(), t: Some(t), v: rec_value, ..Default::default() }).await;
                             }
                         }
-                        format!("ok {op_name} {r_for_ledger}\n{}", snapshot.to_text())
+                        let tabs = session.popup_lines(&opener).await;
+                        format!("ok {op_name} {r_for_ledger}\n{}{fx}{tabs}", snapshot.to_text())
                     }
                     Err(e) => {
                         ledger.lock().await.record_error(e.to_string());
@@ -1927,6 +2002,19 @@ impl SpectraTools {
 fn error_json(e: &anyhow::Error) -> String {
     let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
     format!("ERR {}", chain.join(" <- "))
+}
+
+/// Contenu présent, document chargé et plus aucune requête de données ou de code en vol, deux fois de suite.
+async fn short_but_complete(page: &chromiumoxide::page::Page, mark: &effects::Mark) -> bool {
+    let js = "document.readyState==='complete'&&!!document.body&&(document.body.innerText.trim().length>0||!!document.body.querySelector('input,button,select,textarea,img,svg,canvas,video'))";
+    for _ in 0..2 {
+        let ready: bool = page.evaluate(js).await.ok().and_then(|v| v.into_value().ok()).unwrap_or(false);
+        if !ready || !effects::collect_pending(page, mark).await.is_empty() {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    spectra_cdp::walls::detect(page).await.is_none()
 }
 
 /// Attend que le contenu du DOM se stabilise (deux mesures consécutives de
@@ -1957,9 +2045,10 @@ async fn wait_dom_settled(page: &chromiumoxide::page::Page, timeout_ms: u64) {
     let mut stable_streak = 0u32;
 
     while tokio::time::Instant::now() < deadline {
+        // champs et images comptent : une page sans texte n'est pas une page vide
         let eval = tokio::time::timeout(
             eval_timeout,
-            page.evaluate("document.body ? document.body.innerText.length : 0"),
+            page.evaluate("document.body ? document.body.innerText.length + document.body.querySelectorAll('input,button,select,textarea,img,svg,canvas,video,iframe').length : 0"),
         )
         .await;
 

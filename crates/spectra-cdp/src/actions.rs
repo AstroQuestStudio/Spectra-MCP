@@ -180,7 +180,7 @@ async fn call_on_backend_node(page: &Page, backend_node_id: i64, js_fn_body: &st
     Ok(())
 }
 
-fn is_ref(s: &str) -> bool {
+pub(crate) fn is_ref(s: &str) -> bool {
     let t = s.trim().trim_start_matches('[').trim_end_matches(']');
     t.len() > 1 && t.starts_with('e') && t[1..].chars().all(|c| c.is_ascii_digit())
 }
@@ -241,6 +241,7 @@ pub async fn fill_form(page: &Page, fields: &[FieldValue], diff_only: bool) -> R
     let nodes = crate::snapshot::fetch_nodes(page).await?;
     let target = page.target_id().inner().to_string();
     let mut refs = crate::refs::take(&target).await;
+    let mark = crate::effects::mark(page).await;
     let mut errs = Vec::new();
     for f in fields {
         let outcome: Result<()> = async {
@@ -268,14 +269,15 @@ pub async fn fill_form(page: &Page, fields: &[FieldValue], diff_only: bool) -> R
         }
     }
     crate::refs::put(&target, refs).await;
-    settle(page, 700).await;
+    crate::effects::settle(page, &mark).await;
     let snapshot = crate::snapshot::capture_with_diff(page, diff_only).await?;
+    let fx = crate::effects::collect(page, &mark).await;
     let head = if errs.is_empty() {
         format!("ok {} champs", fields.len())
     } else {
         format!("ERR {} sur {} : {}", errs.len(), fields.len(), errs.join(" ; "))
     };
-    Ok(format!("{head}\n{}", snapshot.to_text()))
+    Ok(format!("{head}\n{}{}", snapshot.to_text(), fx.to_text()))
 }
 
 /// Capture prête à être renvoyée comme image MCP.
@@ -384,6 +386,18 @@ async fn ref_is_visible(page: &Page, r: &str) -> bool {
         .is_ok()
 }
 
+/// Le texte est-il AFFICHÉ ? Lire le HTML brut répondait oui pour un mot présent dans un script, et jamais
+/// pour « R&D » (écrit `R&amp;D`).
+pub async fn text_visible(page: &Page, text: &str) -> bool {
+    let Ok(want) = serde_json::to_string(text) else { return false };
+    let js = format!(
+        "(()=>{{const n=s=>s.replace(/\\s+/g,' ').trim().toLowerCase();const w=n({want});\
+         return n(document.body?document.body.innerText:'').includes(w)||n(document.title).includes(w)||\
+         [...document.querySelectorAll('input:not([type=password]),textarea')].some(e=>n(e.value||'').includes(w))}})()"
+    );
+    page.evaluate(js).await.ok().and_then(|v| v.into_value().ok()).unwrap_or(false)
+}
+
 /// Attend qu'un texte apparaisse dans la page (`text`) et/ou qu'une ref
 /// désigne un élément visible (`r#ref`) — si les deux sont fournis, les deux
 /// doivent être satisfaits. `r#ref` était documenté ("Attendre que cette ref
@@ -394,7 +408,7 @@ pub async fn wait_for(page: &Page, text: Option<&str>, r#ref: Option<&str>, time
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         let text_ok = match text {
-            Some(t) => page.content().await.unwrap_or_default().contains(t),
+            Some(t) => text_visible(page, t).await,
             None => true,
         };
         let ref_ok = match r#ref {
@@ -636,6 +650,7 @@ pub async fn drag_and_drop(
     steps: u32,
     diff_only: bool,
 ) -> Result<String> {
+    let mark = crate::effects::mark(page).await;
     let source_backend_id = crate::resolve_ref(page, from_ref).await?;
     let target_backend_id = crate::resolve_ref(page, to_ref).await?;
 
@@ -693,9 +708,9 @@ pub async fn drag_and_drop(
     )
     .await?;
 
-    settle(page, 700).await;
+    crate::effects::settle(page, &mark).await;
     let snapshot = crate::snapshot::capture_with_diff(page, diff_only).await?;
-    Ok(format!("ok\n{}", snapshot.to_text()))
+    Ok(format!("ok\n{}{}", snapshot.to_text(), crate::effects::collect(page, &mark).await.to_text()))
 }
 
 // ───────────────────────── clavier et défilement ─────────────────────────

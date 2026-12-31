@@ -24,7 +24,7 @@ See [`docs/COMPARISON.md`](docs/COMPARISON.md) for the measured comparison again
 
 ### Prerequisites
 
-- Rust (2021 edition, stable toolchain) — `rustup` with the `x86_64-pc-windows-msvc` target
+- Rust (2021 edition, stable toolchain). On Windows, use the `x86_64-pc-windows-msvc` target; on macOS, install Xcode Command Line Tools (`xcode-select --install`).
 - On Windows: Visual Studio Build Tools with the **Desktop development with C++** workload (the MSVC compiler) **and** the **Windows SDK — Desktop C++ x64/x86** component (it contains `kernel32.lib` and the other Win32 libraries; often missing from a minimal Build Tools installation, so add it explicitly)
 - Node.js **22+** on the PATH (only required for `browser_run_recipe`, degrades gracefully if absent). The recipe runtime (`recipe-runner.mjs`) uses Node's native global `WebSocket`, which is only stable from version 22; on an earlier version, `browser_run_recipe` would fail with `WebSocket is not defined`
 - Google Chrome installed (detected automatically in the standard locations)
@@ -37,7 +37,7 @@ cargo build --release
 
 The `release` profile uses `lto = "thin"` rather than `lto = true` (fat LTO). Full LTO crashed LLVM with an out-of-memory error on a standard development machine while this project was being tuned; `thin` captures most of the performance gain without that risk.
 
-The resulting binary is at `target/release/spectra-server.exe`.
+The resulting binary is at `target/release/spectra-server.exe` on Windows, or `target/release/spectra-server` on macOS/Linux.
 
 ### Permanent installation
 
@@ -45,6 +45,38 @@ The resulting binary is at `target/release/spectra-server.exe`.
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.spectra\bin"
 Copy-Item "target\release\spectra-server.exe" "$env:USERPROFILE\.spectra\bin\spectra-server.exe"
 ```
+
+On macOS/Linux:
+
+```sh
+mkdir -p "$HOME/.spectra/bin"
+cp target/release/spectra-server "$HOME/.spectra/bin/spectra-server"
+```
+
+Profiles and the embedded recipe runtime live under `%LOCALAPPDATA%\Spectra` on Windows,
+`~/Library/Application Support/Spectra` on macOS, and `$XDG_DATA_HOME/Spectra`
+(default `~/.local/share/Spectra`) on Linux. They are never stored in your source repository.
+
+For Codex, register the installed binary (macOS/Linux):
+
+```sh
+codex mcp add spectra -- "$HOME/.spectra/bin/spectra-server"
+```
+
+Ensure Node.js 22+ is on the MCP server's `PATH` to use recipes. For a Homebrew
+versioned Node installation, include its `bin` directory in that environment.
+
+### Container
+
+```bash
+docker build -t spectra .
+```
+
+```bash
+docker run --rm --security-opt seccomp=docker/seccomp-chrome.json spectra doctor
+```
+
+Non-root, Chrome's own sandbox enabled (no `--no-sandbox`), no open port: the MCP client talks to it over stdio (`docker run -i`). Hardened configuration, volumes and virtual display: [`docs/CONTAINER.md`](docs/CONTAINER.md).
 
 ## Enabling it in Claude Code
 
@@ -91,6 +123,11 @@ browser_sessions(action="close_all")
 | `SPECTRA_MINIMAL_CHROME` | Set to `0` to disable the 7 additional launch flags (GPU, notifications, etc. — see docs/COMPARISON.md, section V10) that reduce Chrome's RAM footprint by about 4%. Enabled by default |
 | `SPECTRA_WINDOW_SIZE` | Window + CDP viewport resolution, format `"1920x1080"` (default: `1920x1080`, dense 16:9) |
 | `SPECTRA_PREWARM` | Set to `1` to pre-warm a Chrome as soon as the server starts (20 s TTL if not consumed). Disabled by default: no Chrome opens until an explicit `browser_launch`/`browser_navigate` is called |
+| `SPECTRA_HEADLESS` | Set to `1` to never open a window. On Linux without a display, Spectra switches to headless by itself (`headless` in the `browser_launch` result tells the actual mode) |
+| `SPECTRA_TOOLS` | Restricts the tools offered to the agent: `core`, names, or removals (`-browser_evaluate`). All tools by default |
+| `SPECTRA_ACTION_WAIT_MS` | Longest wait for the requests triggered by an action (4000) |
+| `SPECTRA_NO_SANDBOX` | Set to `1` to disable Chrome's sandbox where the host cannot provide it. Trusted pages only, see [`docs/CONTAINER.md`](docs/CONTAINER.md) |
+| `SPECTRA_BOT_AUTH_AGENT` | Https origin that publishes your agent's public key: navigations are then signed (Web Bot Auth). Off by default. See [`docs/IDENTITY.md`](docs/IDENTITY.md) for this and the other `SPECTRA_BOT_AUTH_*` variables |
 | `SPECTRA_STEALTH` | Set to `1` to disable the most visible automation-detection signals on the page side (`navigator.webdriver`, the "Chrome is being controlled" banner, disabled GPU), to drive a third-party site that blocks detected automated browsers. Disabled by default (`SPECTRA_MINIMAL_CHROME` remains the normal mode, optimized for performance rather than discretion). Combine with `ctx.addInitScript()` on the recipe side for a more thorough JS evasion script (hiding `navigator.plugins`, WebGL fingerprint, etc.). See [Responsible use](#responsible-use) |
 | `SPECTRA_USER_AGENT` | Custom user agent (useful in stealth mode — a default user agent containing `HeadlessChrome` is itself a detection signal); has no effect unless `SPECTRA_STEALTH` is enabled |
 
@@ -103,13 +140,13 @@ browser_sessions(action="close_all")
 | `browser_launch` | Starts or attaches Chrome for the current project |
 | `browser_snapshot` | Captures the condensed accessibility tree (text + `[eN]` refs, with `[disabled]`/`[checked]`/`[expanded]`/... state when present). With `diff_only=true`, returns only a compact summary of nodes added/removed/changed since the previous snapshot of this page (structural diff by `backendDOMNodeId`, not by line text). With `check_a11y=true`, adds an `a11y_issues` list of basic accessibility problems detected. With `detail="compact"` or `"refs_only"`, reduces verbosity to save tokens (see `docs/COMPARISON.md`, section V8) |
 | `browser_navigate` | Navigates to a URL, waits for the application to mount |
-| `browser_click` | Clicks a referenced element. Supports `diff_only=true` |
+| `browser_click` | Clicks a ref or an exact label (`Submit`, `Row 3 > Delete`). Waits for the requests it triggered, then returns the change, failed requests, exceptions and opened tabs ([`docs/ACTIONS.md`](docs/ACTIONS.md)). Supports `diff_only=true` |
 | `browser_type` | Types text, with an optional submit (Enter). Supports `diff_only=true` |
 | `browser_fill_form` | Fills several fields in a single call. Supports `diff_only=true` |
 | `browser_select_option` | Selects a `<select>` option. Supports `diff_only=true` |
 | `browser_hover` | Hovers an element. Supports `diff_only=true` |
 | `browser_screenshot` | Image capture (reserved for visual checks) |
-| `browser_wait_for` | Waits for a text to appear and/or for a ref to designate an element that is actually rendered (valid `DOM.getBoxModel`), with a configurable timeout |
+| `browser_wait_for` | Waits for a text to be displayed and/or for a ref to designate an element that is actually rendered (valid `DOM.getBoxModel`), with a configurable timeout |
 | `browser_console_messages` | Deduplicated console messages, with a counter |
 | `browser_network_requests` | Network requests grouped by domain/status |
 | `browser_network_request_detail` | Full detail of a request (headers, status) |
@@ -135,7 +172,7 @@ browser_sessions(action="close_all")
 | `browser_dialog` | Pending JavaScript dialog (`confirm`, `prompt`, `beforeunload`): `status`, `accept`, `dismiss` (+ `text`). Never accepted automatically |
 | `browser_sessions` | `list`, `end` (closes YOUR agent session), `close` (one project), `close_all`, `gc` |
 | `browser_report` | Compiles the session log (navigations, actions, errors, dialogs) into a structured report |
-| `browser_act_sequence` | Runs a sequence of actions (`click`/`type`/`select_option`/`hover`/`press`) in a single call, without going back through a reasoning turn between steps. With `diff_only=true`, adds a compact summary of the change (captured once, after the last step) |
+| `browser_act_sequence` | Runs a sequence of actions (`click`/`type`/`select_option`/`hover`/`press`/`wait`) in a single call, without going back through a reasoning turn between steps. A label may target an element that only appears after the previous step. With `diff_only=true`, adds a compact summary of the change (captured once, after the last step) |
 | `browser_storage_state` | Exports (`action="export"`) or re-injects (`action="import"`) cookies + localStorage + sessionStorage of the active page, so a test session does not have to replay a full sign-in flow on an authenticated app |
 | `browser_drag` | Drags one element (`from_ref`) onto another (`to_ref`): reorder a list, move a kanban card. Progressive mouse movement (not a teleport) so that the pointer sensors of JS DnD libraries (dnd-kit, react-dnd, sortablejs) arm correctly |
 
@@ -213,6 +250,16 @@ An `alert()` (a single button, no effect) is closed immediately and logged. A `c
 
 Visited pages are untrusted data. By default, the internal network (localhost, 10/8, 172.16/12, 192.168/16, 169.254/16, `file:`, exotic schemes) is refused for navigation, tabs, recipes and `browser_render`, redirects and iframes included. Only the owner can override this, through configuration: `SPECTRA_ALLOW_HOSTS=localhost:8080,127.0.0.1:*` (never through a tool parameter). Details, known limits, sanitized recipe names: [`docs/SECURITY.md`](docs/SECURITY.md).
 
+## Protected sites: identify instead of disguise
+
+Spectra does not solve CAPTCHAs or fake fingerprints. It drives a real, consistent Chrome, can **sign its navigations** (Web Bot Auth, Ed25519) so that a site can verify who is visiting, and **names anti-bot walls** (Cloudflare, AWS WAF, DataDome, HUMAN, Akamai, Imperva, HTTP 429): the agent is told that it did not receive the page and what to do next, instead of summarizing "Just a moment…" or reloading in a loop. See [`docs/IDENTITY.md`](docs/IDENTITY.md).
+
+```bash
+spectra-server doctor
+```
+
+checks Chrome, sandbox, data folder, Node and identity on this machine, and prints what sites see (`seen_by_sites`).
+
 ## Startup pre-warming
 
 When `SPECTRA_PREWARM=1` is set, Spectra silently pre-warms a Chrome for the current directory (the most likely project) as soon as the server starts, without blocking the MCP handshake. If the first `browser_launch`/`browser_navigate` targets that same project, it instantly picks up this already-started Chrome. If it is never consumed, it closes automatically after 20 seconds — no risk of silent accumulation.
@@ -222,6 +269,10 @@ When `SPECTRA_PREWARM=1` is set, Spectra silently pre-warms a Chrome for the cur
 ```
 node tests/smoke.mjs      # the 38 tools, one by one
 node tests/security.mjs   # network policy, JS dialogs, recipe names, console stacks
+node tests/effects.mjs    # real effect of an action, errors, opened tabs, labels, one-call flows
+node tests/lifecycle.mjs  # no display, busy port, real shutdown, crashes, recycled PIDs
+node tests/identity.mjs   # signed navigations (checked by an independent verifier), anti-bot walls
+node tests/container.mjs  # the Docker image in its hardened configuration (needs docker build -t spectra .)
 node tests/agents.mjs     # agent sessions: isolation, closing, garbage collection, parallelism (--no-measure skips the measurement)
 ```
 
