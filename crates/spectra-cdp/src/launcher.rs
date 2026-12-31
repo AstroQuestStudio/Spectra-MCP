@@ -676,6 +676,11 @@ async fn spawn_chrome(
     if !stealth {
         disabled_features.extend(["BackForwardCache", "AcceptCHFrame", "PrivacySandboxSettings4"]);
     }
+    // Choix du propriétaire seulement : lire les iframes d'un autre site (voir frames.rs).
+    if crate::frames::read_all() {
+        disabled_features.extend(["IsolateOrigins", "site-per-process"]);
+        args.push("--disable-site-isolation-trials".to_string());
+    }
     args.push(format!("--disable-features={}", disabled_features.join(",")));
 
     if std::env::var("SPECTRA_MINIMAL_CHROME").as_deref() != Ok("0") && !stealth {

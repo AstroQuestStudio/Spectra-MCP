@@ -134,11 +134,12 @@ struct Ctx<'a> {
 const UI_ROLES: &[&str] = &[
     "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "menuitem",
     "menuitemcheckbox", "menuitemradio", "tab", "switch", "slider", "spinbutton", "treeitem", "option",
+    "date", "datetime", "inputtime", "colorwell",
 ];
 
 const INLINE_ROLES: &[&str] = &[
     "generic", "strong", "emphasis", "mark", "code", "time", "Abbr", "subscript", "superscript", "deletion",
-    "insertion", "LabelText", "label", "RootWebArea", "WebArea", "Iframe", "none", "presentation",
+    "insertion", "LabelText", "label", "RootWebArea", "WebArea", "none", "presentation",
     "InlineTextBox",
 ];
 
@@ -356,7 +357,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let value = clean(&n.value);
-        if !value.is_empty() && matches!(role, "textbox" | "searchbox" | "combobox" | "slider" | "spinbutton" | "listbox") {
+        if !value.is_empty() && matches!(role, "textbox" | "searchbox" | "combobox" | "slider" | "spinbutton" | "listbox" | "date" | "datetime" | "inputtime" | "colorwell") {
             text.push_str(&format!(" =\"{}\"", truncate(&value, 40)));
         }
         if !n.state_flags.is_empty() {
@@ -444,6 +445,13 @@ impl<'a> Ctx<'a> {
             "table" | "grid" | "treegrid" => self.table(n),
             "row" => self.row(n),
             r if landmark_tag(r).is_some() => self.landmark(n, landmark_tag(r).unwrap()),
+            "Iframe" => self.iframe(n),
+            crate::frames::FOREIGN => {
+                self.flush();
+                if !self.dry && !self.p.skip_chrome {
+                    self.out.push(Line { kind: Kind::Head, indent: self.indent, text: format!("<iframe {} : autre site, contenu non lu>", truncate(&n.name, 80)) });
+                }
+            }
             "group" | "article" | "figure" | "blockquote" | "paragraph" | "caption" | "figcaption" => {
                 self.flush();
                 let nm = clean(&n.name);
@@ -553,6 +561,27 @@ impl<'a> Ctx<'a> {
             }
         }
         let lines = self.compress(rows, self.p.rows_max, (self.p.rows_max.saturating_mul(2) / 3).max(1), "lignes", indent);
+        self.out.extend(lines);
+    }
+
+    /// Contenu d'un cadre, sous une ligne qui le situe ; rien si le cadre n'a rien à montrer.
+    fn iframe(&mut self, n: &RawAxNode) {
+        self.flush();
+        let old = self.indent;
+        if !self.p.skip_chrome {
+            self.indent = (old + 1).min(3);
+        }
+        let lines = self.capture(|s| {
+            s.children(n);
+            s.flush();
+        });
+        self.indent = old;
+        if lines.is_empty() {
+            return;
+        }
+        if !self.p.skip_chrome {
+            self.out.push(Line { kind: Kind::Head, indent: old, text: format!("<iframe {}>", truncate(&clean(&n.name), 50)).replace(" >", ">") });
+        }
         self.out.extend(lines);
     }
 
@@ -822,7 +851,7 @@ fn role_alias(tok: &str) -> Option<&'static [&'static str]> {
     Some(match tok {
         "bouton" | "button" | "btn" => &["button"],
         "lien" | "link" => &["link"],
-        "champ" | "saisie" | "input" | "textbox" | "zone" => &["textbox", "searchbox", "combobox", "spinbutton"],
+        "champ" | "saisie" | "input" | "textbox" | "zone" => &["textbox", "searchbox", "combobox", "spinbutton", "date", "datetime", "inputtime", "colorwell"],
         "case" | "checkbox" | "cocher" => &["checkbox", "switch", "radio"],
         "onglet" | "tab" => &["tab"],
         "titre" | "heading" | "h1" | "h2" | "h3" => &["heading"],
@@ -1043,6 +1072,20 @@ pub fn exact(nodes: &[RawAxNode], label: &str, roles: &[&str]) -> Vec<Hit> {
         hits = search(label, None, &|r: &str| r == "heading");
     }
     hits
+}
+
+/// Élément qui affiche exactement ce texte, qu'il soit actionnable ou non (zone de dépôt, carte à glisser).
+pub fn showing(nodes: &[RawAxNode], text: &str) -> Vec<i64> {
+    let by_id = index(nodes);
+    let want = norm(&clean(text));
+    let mut out: Vec<i64> = nodes
+        .iter()
+        .filter(|n| n.role == "StaticText" && !n.ignored && norm(&clean(&n.name)) == want)
+        .filter_map(|n| by_id.get(n.parent_id.as_deref()?)?.backend_dom_node_id)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Localisateur durable d'un élément : (rôle, nom, contexte). Contrairement à une ref,

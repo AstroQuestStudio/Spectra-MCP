@@ -4,7 +4,7 @@
 
 Spectra pilote Chrome directement via le Chrome DevTools Protocol (CDP), sans la couche d'abstraction de Playwright, pour donner à un agent IA (Claude Code ou tout client MCP) un contrôle de navigateur rapide, dense en information, et extensible par projet.
 
-Voir [`docs/COMPARISON.md`](docs/COMPARISON.md) pour le comparatif chiffré face à Playwright MCP, mesuré sur une application réelle.
+Voir [`docs/COMPARISON.md`](docs/COMPARISON.md) pour le comparatif chiffré face à Playwright MCP, mesuré sur une application réelle, [`docs/BENCH_PLAYWRIGHT.md`](docs/BENCH_PLAYWRIGHT.md) pour 13 parcours reproductibles face à la version de décembre 2026, et [`docs/MAINTENANCE.md`](docs/MAINTENANCE.md) pour reprendre le projet après une pause.
 
 ## Pourquoi
 
@@ -122,6 +122,7 @@ browser_sessions(action="close_all")
 | `SPECTRA_HEADLESS` | Mettre à `1` pour ne jamais ouvrir de fenêtre. Sous Linux sans écran, Spectra passe seul en mode sans fenêtre (`headless` dans le résultat de `browser_launch` dit le mode réel) |
 | `SPECTRA_TOOLS` | Restreint les outils proposés à l'agent : `core`, des noms, ou des retraits (`-browser_evaluate`). Tous par défaut |
 | `SPECTRA_ACTION_WAIT_MS` | Attente maximale des requêtes déclenchées par une action (4000) |
+| `SPECTRA_FRAMES` | Mettre à `all` pour lire et remplir les iframes d'un autre site (paiement, widget). Coupe l'isolation des sites de Chrome : sites de confiance seulement, voir [`docs/SECURITY.md`](docs/SECURITY.md). Désactivé par défaut |
 | `SPECTRA_NO_SANDBOX` | Mettre à `1` pour couper le bac à sable de Chrome là où l'hôte ne le permet pas. Pages de confiance seulement, voir [`docs/CONTAINER.md`](docs/CONTAINER.md) |
 | `SPECTRA_BOT_AUTH_AGENT` | Origine https qui publie la clé publique de l'agent : les navigations sont alors signées (Web Bot Auth). Désactivé par défaut. Voir [`docs/IDENTITY.md`](docs/IDENTITY.md), aussi pour les autres `SPECTRA_BOT_AUTH_*` |
 | `SPECTRA_STEALTH` | Mettre à `1` pour désactiver les signaux de détection d'automatisation les plus visibles côté page (`navigator.webdriver`, bannière "Chrome est contrôlé", GPU désactivé) — pour piloter un site tiers qui bloque les navigateurs automatisés détectés. Désactivé par défaut (`SPECTRA_MINIMAL_CHROME` reste le mode normal, optimisé perf plutôt que discrétion). Combiner avec `ctx.addInitScript()` côté recipe pour un script d'évasion JS plus poussé (masquer `navigator.plugins`, WebGL fingerprint, etc.) |

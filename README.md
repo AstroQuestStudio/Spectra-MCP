@@ -8,7 +8,7 @@ Spectra is a source-available, free-to-use MCP server that gives AI agents fast,
 
 Spectra drives Chrome directly through the Chrome DevTools Protocol (CDP), without Playwright's abstraction layer, to give an AI agent (Claude Code or any MCP client) fast, information-dense browser control that can be extended per project.
 
-See [`docs/COMPARISON.md`](docs/COMPARISON.md) for the measured comparison against Playwright MCP on a real application (the document is written in French; it opens with an English summary). A French version of this README is available in [`README.fr.md`](README.fr.md).
+See [`docs/COMPARISON.md`](docs/COMPARISON.md) for the measured comparison against Playwright MCP on a real application (the document is written in French; it opens with an English summary). [`docs/BENCH_PLAYWRIGHT.md`](docs/BENCH_PLAYWRIGHT.md) (French) has 13 reproducible scenarios against the December 2026 release, and [`docs/MAINTENANCE.md`](docs/MAINTENANCE.md) (French) explains how to resume the project after a pause. A French version of this README is available in [`README.fr.md`](README.fr.md).
 
 ## Why
 
@@ -126,6 +126,7 @@ browser_sessions(action="close_all")
 | `SPECTRA_HEADLESS` | Set to `1` to never open a window. On Linux without a display, Spectra switches to headless by itself (`headless` in the `browser_launch` result tells the actual mode) |
 | `SPECTRA_TOOLS` | Restricts the tools offered to the agent: `core`, names, or removals (`-browser_evaluate`). All tools by default |
 | `SPECTRA_ACTION_WAIT_MS` | Longest wait for the requests triggered by an action (4000) |
+| `SPECTRA_FRAMES` | Set to `all` to read and fill iframes from another site (payment, widget). Turns off Chrome's site isolation: trusted sites only, see [`docs/SECURITY.md`](docs/SECURITY.md). Off by default |
 | `SPECTRA_NO_SANDBOX` | Set to `1` to disable Chrome's sandbox where the host cannot provide it. Trusted pages only, see [`docs/CONTAINER.md`](docs/CONTAINER.md) |
 | `SPECTRA_BOT_AUTH_AGENT` | Https origin that publishes your agent's public key: navigations are then signed (Web Bot Auth). Off by default. See [`docs/IDENTITY.md`](docs/IDENTITY.md) for this and the other `SPECTRA_BOT_AUTH_*` variables |
 | `SPECTRA_STEALTH` | Set to `1` to disable the most visible automation-detection signals on the page side (`navigator.webdriver`, the "Chrome is being controlled" banner, disabled GPU), to drive a third-party site that blocks detected automated browsers. Disabled by default (`SPECTRA_MINIMAL_CHROME` remains the normal mode, optimized for performance rather than discretion). Combine with `ctx.addInitScript()` on the recipe side for a more thorough JS evasion script (hiding `navigator.plugins`, WebGL fingerprint, etc.). See [Responsible use](#responsible-use) |

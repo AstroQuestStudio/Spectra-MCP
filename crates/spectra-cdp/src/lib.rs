@@ -4,6 +4,8 @@ pub mod console;
 pub mod design;
 pub mod dialogs;
 pub mod effects;
+pub mod frame_guard;
+pub mod frames;
 pub mod hmr;
 pub mod identity;
 pub mod launcher;
@@ -32,7 +34,7 @@ pub use session::BrowserSession;
 pub use snapshot::{Snapshot, SnapshotNode};
 
 /// Champs où l'on peut écrire, et listes : restreignent la recherche par libellé.
-pub const TEXT_ROLES: &[&str] = &["textbox", "searchbox", "combobox", "spinbutton"];
+pub const TEXT_ROLES: &[&str] = &["textbox", "searchbox", "combobox", "spinbutton", "date", "datetime", "inputtime", "colorwell"];
 pub const SELECT_ROLES: &[&str] = &["combobox", "listbox"];
 
 /// Cible d'une action : une ref (`e12`) ou le libellé EXACT d'un élément (`Valider`, `Ligne 3 > Supprimer`).
@@ -56,9 +58,27 @@ pub async fn resolve_target(page: &Page, key: &str, roles: &[&str]) -> Result<i6
     };
     refs::put(&target, refs).await;
     if found.is_empty() {
-        bail!("introuvable: « {key} »{}", if near.is_empty() { String::new() } else { format!(" — proches :\n{}", near.join("\n")) });
+        let unread = frames::unread(&nodes);
+        let unread = if unread.is_empty() { String::new() } else { format!(" (iframe d'un autre site, non lue : {} ; voir SPECTRA_FRAMES)", unread.join(", ")) };
+        bail!("introuvable: « {key} »{unread}{}", if near.is_empty() { String::new() } else { format!(" — proches :\n{}", near.join("\n")) });
     }
     bail!("ambigu: {} éléments « {key} » — vise une ref, ou écris « contexte > {key} » :\n{}", found.len(), near.join("\n"))
+}
+
+/// Point de départ ou d'arrivée d'un glisser : comme `resolve_target`, ou l'élément qui affiche ce texte exact
+/// (une zone de dépôt n'a souvent aucun rôle).
+pub async fn resolve_spot(page: &Page, key: &str) -> Result<i64> {
+    let failed = match resolve_target(page, key, &[]).await {
+        Ok(id) => return Ok(id),
+        Err(e) => e,
+    };
+    // un libellé ambigu reste une erreur : seul un libellé sans élément actionnable se cherche dans le texte
+    if !actions::is_ref(key) && failed.to_string().starts_with("introuvable") {
+        if let [one] = lens::showing(&snapshot::fetch_nodes(page).await?, key).as_slice() {
+            return Ok(*one);
+        }
+    }
+    Err(failed)
 }
 
 pub async fn resolve_ref(page: &Page, r: &str) -> Result<i64> {

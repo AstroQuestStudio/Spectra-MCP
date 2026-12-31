@@ -33,6 +33,19 @@ Dérogation, **uniquement par configuration du propriétaire** (jamais par un pa
 Limite connue : le DNS de Chrome est indépendant du nôtre (réattribution DNS entre deux résolutions) ; le garde
 revérifie chaque saut de redirection, pas chaque connexion TCP.
 
+Le garde est posé deux fois : sur chaque onglet, et sur le navigateur entier (`frame_guard.rs`), parce que Chrome
+fait tourner l'iframe d'un autre site hors de l'onglet. Conséquence : quand deux processus Spectra partagent le même
+Chrome avec des listes `SPECTRA_ALLOW_HOSTS` différentes, une navigation doit être permise par les deux.
+
+## Iframes d'un autre site
+Chrome isole l'iframe d'un autre site dans son propre processus. Par défaut Spectra garde cette isolation : le
+contenu du cadre n'est pas lu, et la page l'indique (`<iframe paiement (js.exemple.com) : autre site, contenu non lu>`).
+
+`SPECTRA_FRAMES=all` lance Chrome sans isolation des sites : l'agent lit et remplit alors ces cadres. Ce que cela
+coûte : une page hostile qui exploiterait une faille du moteur de rendu pourrait atteindre les données des autres
+sites ouverts dans le même onglet. À réserver à des sites de confiance, avec un profil sans autres connexions. Sans
+effet sur un Chrome déjà lancé.
+
 ## Port de pilotage et rattachement
 Chrome est lancé avec `--remote-debugging-address=127.0.0.1` (jamais sur le réseau). Si le port du projet est déjà pris, Chrome
 en choisit un autre ; Spectra lit l'adresse annoncée par CE Chrome et ne peut donc pas se brancher sur un autre par erreur. En mode `auto`, Spectra ne
