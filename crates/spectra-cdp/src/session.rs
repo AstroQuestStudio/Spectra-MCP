@@ -33,6 +33,7 @@ pub struct BrowserSession {
     /// responsabilité de nettoyage (voir le registre de sessions).
     owns_process: bool,
     ws_url: String,
+    _frame_guard: Option<crate::frame_guard::Guard>,
     driver: Mutex<Browser>,
     pages: Mutex<HashMap<String, Page>>,
     active_page_id: Mutex<Option<String>>,
@@ -209,6 +210,7 @@ impl BrowserSession {
         let project_key = project_key.into();
         let outcome: LaunchOutcome =
             launch_or_attach_ex(&project_key, mode, headless, None, minimized).await?;
+        let frame_guard = crate::frame_guard::install(&outcome.ws_url).await?;
 
         // Enregistre cette session comme active sur ce profil AVANT de
         // retourner — que ce process ait spawn Chrome ou qu'il vienne de s'y
@@ -221,6 +223,7 @@ impl BrowserSession {
             profile_dir: outcome.profile_dir,
             owns_process: !outcome.attached_existing,
             ws_url: outcome.ws_url,
+            _frame_guard: frame_guard,
             driver: Mutex::new(outcome.browser),
             pages: Mutex::new(HashMap::new()),
             active_page_id: Mutex::new(None),
@@ -765,7 +768,15 @@ impl BrowserSession {
             use chromiumoxide::cdp::browser_protocol::page::{SetWebLifecycleStateParams, SetWebLifecycleStateState};
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), page.execute(SetWebLifecycleStateParams::new(SetWebLifecycleStateState::Active))).await;
         }
+        let id = page.target_id().clone();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), page.close()).await;
+        // Chrome répond avant d'avoir retiré l'onglet : la liste qui suit le montrerait encore.
+        for _ in 0..25 {
+            if self.driver.lock().await.get_page(id.clone()).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         launcher::release_tabs(&self.profile_dir, Some(&target));
         launcher::drop_tab_entries(&self.profile_dir, std::slice::from_ref(&target));
         release_page_state(&target).await;

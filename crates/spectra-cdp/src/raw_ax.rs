@@ -18,6 +18,9 @@ use std::borrow::Cow;
 pub struct RawGetFullAxTree {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<i64>,
+    /// Cadre à lire ; la page principale si absent.
+    #[serde(rename = "frameId", skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
 }
 
 impl Method for RawGetFullAxTree {
@@ -55,7 +58,33 @@ pub fn parse_nodes(value: &serde_json::Value) -> Vec<RawAxNode> {
     let Some(nodes) = value.get("nodes").and_then(|n| n.as_array()) else {
         return Vec::new();
     };
-    nodes.iter().map(parse_node).collect()
+    let mut nodes: Vec<RawAxNode> = nodes.iter().map(parse_node).collect();
+    whole_dates(&mut nodes);
+    nodes
+}
+
+/// Champs que Chrome découpe en segments (jour, mois, heure…). Leur valeur s'écrit d'un bloc.
+pub const DATE_ROLES: &[&str] = &["date", "datetime", "inputtime", "colorwell"];
+
+/// Un champ date est UN champ : ses segments n'acceptent pas de texte et coûtent quatre lignes à lire.
+fn whole_dates(nodes: &mut Vec<RawAxNode>) {
+    let mut gone: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack: Vec<String> = Vec::new();
+    for n in nodes.iter_mut().filter(|n| matches!(n.role.as_str(), "Date" | "DateTime" | "InputTime" | "ColorWell")) {
+        n.role = n.role.to_ascii_lowercase();
+        stack.append(&mut n.child_ids);
+    }
+    if stack.is_empty() {
+        return;
+    }
+    let kids: std::collections::HashMap<&str, &Vec<String>> = nodes.iter().map(|n| (n.node_id.as_str(), &n.child_ids)).collect();
+    while let Some(id) = stack.pop() {
+        if let Some(k) = kids.get(id.as_str()) {
+            stack.extend(k.iter().cloned());
+        }
+        gone.insert(id);
+    }
+    nodes.retain(|n| !gone.contains(&n.node_id));
 }
 
 fn parse_node(n: &serde_json::Value) -> RawAxNode {
@@ -138,4 +167,24 @@ fn extract_state_flags(n: &serde_json::Value) -> Vec<&'static str> {
         }
     }
     flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_champ_date_est_un_seul_champ() {
+        let tree = serde_json::json!({ "nodes": [
+            { "nodeId": "1", "childIds": ["2", "6"], "role": { "value": "form" } },
+            { "nodeId": "2", "parentId": "1", "childIds": ["3"], "role": { "value": "Date" }, "name": { "value": "Départ" }, "backendDOMNodeId": 7 },
+            { "nodeId": "3", "parentId": "2", "childIds": ["4", "5"], "ignored": true },
+            { "nodeId": "4", "parentId": "3", "role": { "value": "spinbutton" }, "name": { "value": "Month" } },
+            { "nodeId": "5", "parentId": "3", "role": { "value": "spinbutton" }, "name": { "value": "Day" } },
+            { "nodeId": "6", "parentId": "1", "role": { "value": "spinbutton" }, "name": { "value": "Quantité" } },
+        ] });
+        let seen: Vec<(String, String)> = parse_nodes(&tree).into_iter().map(|n| (n.role, n.name)).collect();
+        let want = [("form", ""), ("date", "Départ"), ("spinbutton", "Quantité")];
+        assert_eq!(seen, want.map(|(r, n)| (r.to_string(), n.to_string())));
+    }
 }

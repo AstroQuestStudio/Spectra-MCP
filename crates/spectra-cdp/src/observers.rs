@@ -214,11 +214,12 @@ async fn install_vitals_observer(page: &Page) {
 /// Une seule tâche, requêtes d'abord : Chrome annonce toujours une requête avant sa réponse, mais des tâches
 /// séparées pouvaient traiter la fin avant le début, et la requête restait « en cours » pour toujours.
 async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
-    let (Ok(mut sent), Ok(mut received), Ok(mut finished), Ok(mut failed)) = (
+    let (Ok(mut sent), Ok(mut received), Ok(mut finished), Ok(mut failed), Ok(mut detached)) = (
         page.event_listener::<EventRequestWillBeSent>().await,
         page.event_listener::<EventResponseReceived>().await,
         page.event_listener::<EventLoadingFinished>().await,
         page.event_listener::<EventLoadingFailed>().await,
+        page.event_listener::<chromiumoxide::cdp::browser_protocol::page::EventFrameDetached>().await,
     ) else {
         return;
     };
@@ -238,6 +239,7 @@ async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
                         event.request.headers.inner().clone(),
                         event.r#type.as_ref().map(|t| format!("{t:?}")),
                         event.loader_id.inner().to_string(),
+                        event.frame_id.as_ref().map(|f| f.inner().to_string()).unwrap_or_default(),
                     );
                 }
                 Some(event) = received.next() => {
@@ -256,6 +258,7 @@ async fn spawn_network_listeners(page: &Page, buf: SharedNetworkBuffer) {
                 }
                 Some(event) = finished.next() => buf.lock().await.record_finished(event.request_id.inner()),
                 Some(event) = failed.next() => buf.lock().await.record_failure(event.request_id.inner(), event.error_text.clone()),
+                Some(event) = detached.next() => buf.lock().await.abandon_frame(event.frame_id.inner()),
                 else => break,
             }
         }
@@ -354,8 +357,12 @@ pub fn blocked_since(target: &str, since_ts: u64) -> Vec<BlockedRequest> {
     blocked_registry().lock().ok().and_then(|m| m.get(target).map(|v| v.iter().filter(|b| b.ts >= since_ts).cloned().collect())).unwrap_or_default()
 }
 
-fn record_blocked(target: &str, url: &str, reason: &str) {
+pub(crate) fn record_blocked(target: &str, url: &str, reason: &str) {
     if let Ok(mut m) = blocked_registry().lock() {
+        // une page hostile peut multiplier les cadres refusés : mémoire bornée
+        if m.len() >= 500 && !m.contains_key(target) {
+            m.clear();
+        }
         let v = m.entry(target.to_string()).or_default();
         if v.len() >= 30 {
             v.remove(0);
@@ -365,7 +372,7 @@ fn record_blocked(target: &str, url: &str, reason: &str) {
 }
 
 /// Schémas de contenu local (jamais le réseau) laissés passer par le garde pour les sous-ressources.
-fn is_local_content(url: &str) -> bool {
+pub(crate) fn is_local_content(url: &str) -> bool {
     let u = url.trim_start().to_ascii_lowercase();
     u.starts_with("data:") || u.starts_with("blob:") || u.starts_with("about:") || u.starts_with("filesystem:")
 }

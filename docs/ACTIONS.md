@@ -35,6 +35,19 @@ plusieurs éléments est une erreur qui liste les candidats avec leurs refs.
 
 `browser_fill_form` garde sa recherche plus souple de champs.
 
+`browser_drag` accepte aussi le texte exact affiché par un élément sans rôle, comme une zone de dépôt.
+
+## Dates, heures, couleurs, curseurs
+
+Un champ date est un seul champ (`[e3 date Départ ="2026-03-14"]`). Sa valeur s'écrit d'un bloc, au format du
+navigateur : `2026-03-14`, `08:30`, `2026-03-14T08:30`, `2026-03`, `2026-W11`, `#1a2b3c`. Une valeur refusée est
+une erreur qui donne le format ; `14/03/2026` n'est pas interprété.
+
+## Iframes
+
+Le contenu d'une iframe du même site apparaît sous une ligne `<iframe titre>` et se manipule comme le reste de la
+page. Celui d'un autre site est annoncé mais pas lu : voir `SPECTRA_FRAMES` dans [`SECURITY.md`](SECURITY.md).
+
 ## Un parcours en un appel
 
 ```json

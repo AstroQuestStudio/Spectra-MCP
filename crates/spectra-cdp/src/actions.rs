@@ -5,10 +5,12 @@ use chromiumoxide::cdp::browser_protocol::dom::{
     ScrollIntoViewIfNeededParams, SetFileInputFilesParams,
 };
 use chromiumoxide::cdp::browser_protocol::input::{
+    DispatchDragEventParams, DispatchDragEventType, EventDragIntercepted, SetInterceptDragsParams,
     DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams, DispatchMouseEventType,
     MouseButton,
 };
 use chromiumoxide::page::Page;
+use futures::StreamExt;
 use std::time::Duration;
 
 fn bid(id: i64) -> BackendNodeId {
@@ -88,6 +90,42 @@ pub async fn hover_backend_node(page: &Page, backend_node_id: i64) -> Result<()>
     Ok(())
 }
 
+/// Date, heure, couleur, curseur : ces champs ignorent le texte inséré. Leur valeur est posée d'un bloc, avec
+/// les évènements qu'attendent les frameworks. `false` si le champ se remplit au clavier ; erreur, avec le
+/// format attendu, si le champ refuse la valeur (jamais un « ok » sans effet).
+async fn set_whole_value(page: &Page, backend_node_id: i64, text: &str) -> Result<bool> {
+    let value = serde_json::to_string(text.trim())?;
+    let js = format!(
+        r#"function() {{
+            const el = this, v = {value};
+            const form = {{ date: 'AAAA-MM-JJ', time: 'HH:MM', 'datetime-local': 'AAAA-MM-JJTHH:MM', month: 'AAAA-MM', week: 'AAAA-Wnn', color: '#rrvvbb', range: 'nombre' }}[el.type];
+            if (el.tagName !== 'INPUT' || !form) return '';
+            if (el.disabled || el.readOnly) return 'champ verrouillé';
+            const set = Object.getOwnPropertyDescriptor(el.ownerDocument.defaultView.HTMLInputElement.prototype, 'value').set;
+            const before = el.value;
+            set.call(el, v);
+            const taken = el.type === 'range' ? v !== '' && Number(el.value) === Number(v) : el.type === 'color' ? el.value === v.toLowerCase() : v === '' || el.value !== '';
+            if (!taken) {{ set.call(el, before); return `valeur refusée par le champ (${{el.type}}) : format ${{form}}` + (el.type === 'range' ? `, de ${{el.min || 0}} à ${{el.max || 100}}, pas de ${{el.step || 1}}` : ''); }}
+            if (el.value !== before) for (const t of ['input', 'change']) el.dispatchEvent(new Event(t, {{ bubbles: true }}));
+            return 'ok';
+        }}"#
+    );
+    let resolved = page.execute(ResolveNodeParams::builder().backend_node_id(bid(backend_node_id)).build()).await?;
+    let object_id = resolved.result.object.object_id.clone().context("impossible de résoudre l'objet JS pour ce noeud")?;
+    let call = chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnParams::builder()
+        .function_declaration(js)
+        .object_id(object_id)
+        .return_by_value(true)
+        .build()
+        .unwrap();
+    let out = page.execute(call).await?;
+    match out.result.result.value.as_ref().and_then(|v| v.as_str()).unwrap_or_default() {
+        "" => Ok(false),
+        "ok" => Ok(true),
+        why => anyhow::bail!("{why}"),
+    }
+}
+
 pub async fn type_into_backend_node(
     page: &Page,
     backend_node_id: i64,
@@ -96,6 +134,9 @@ pub async fn type_into_backend_node(
 ) -> Result<()> {
     page.execute(FocusParams::builder().backend_node_id(bid(backend_node_id)).build()).await?;
 
+    if set_whole_value(page, backend_node_id, text).await? {
+        return Ok(());
+    }
     // Un seul aller-retour CDP pour tout le texte (`Input.insertText`) au lieu
     // d'un par caractère : bien plus rapide sur un champ long, et déclenche
     // les évènements `input` que React/Vue écoutent.
@@ -186,7 +227,7 @@ pub(crate) fn is_ref(s: &str) -> bool {
 }
 
 const FIELD_ROLES: &[&str] =
-    &["textbox", "searchbox", "combobox", "listbox", "checkbox", "radio", "switch", "spinbutton", "slider"];
+    &["textbox", "searchbox", "combobox", "listbox", "checkbox", "radio", "switch", "spinbutton", "slider", "date", "datetime", "inputtime", "colorwell"];
 
 /// Cible d'un champ : une ref (`e12`) ou un libellé (`Prénom`, ou
 /// `Question > Option` pour départager des options identiques).
@@ -392,8 +433,10 @@ pub async fn text_visible(page: &Page, text: &str) -> bool {
     let Ok(want) = serde_json::to_string(text) else { return false };
     let js = format!(
         "(()=>{{const n=s=>s.replace(/\\s+/g,' ').trim().toLowerCase();const w=n({want});\
-         return n(document.body?document.body.innerText:'').includes(w)||n(document.title).includes(w)||\
-         [...document.querySelectorAll('input:not([type=password]),textarea')].some(e=>n(e.value||'').includes(w))}})()"
+         const seen=d=>n(d.body?d.body.innerText:'').includes(w)||n(d.title).includes(w)||\
+         [...d.querySelectorAll('input:not([type=password]),textarea')].some(e=>n(e.value||'').includes(w))||\
+         [...d.querySelectorAll('iframe')].some(f=>{{try{{return f.getClientRects().length>0&&!!f.contentDocument&&seen(f.contentDocument)}}catch{{return false}}}});\
+         return seen(document)}})()"
     );
     page.evaluate(js).await.ok().and_then(|v| v.into_value().ok()).unwrap_or(false)
 }
@@ -651,12 +694,34 @@ pub async fn drag_and_drop(
     diff_only: bool,
 ) -> Result<String> {
     let mark = crate::effects::mark(page).await;
-    let source_backend_id = crate::resolve_ref(page, from_ref).await?;
-    let target_backend_id = crate::resolve_ref(page, to_ref).await?;
+    let source_backend_id = crate::resolve_spot(page, from_ref).await?;
+    let target_backend_id = crate::resolve_spot(page, to_ref).await?;
 
     let (sx, sy) = center_of(page, source_backend_id).await?;
     let (tx, ty) = center_of(page, target_backend_id).await?;
 
+    // Un élément `draggable` lance un glisser HTML5, que la souris émulée ne mène pas au bout : Chrome nous le
+    // confie et on le termine avec ses propres évènements. Les autres glissers (curseurs, dnd-kit) restent à la souris.
+    let mut started = page.event_listener::<EventDragIntercepted>().await?;
+    let intercept = page.execute(SetInterceptDragsParams::new(true)).await.is_ok();
+    let moved = drag_path(page, (sx, sy), (tx, ty), steps, &mut started).await;
+    if intercept {
+        let _ = page.execute(SetInterceptDragsParams::new(false)).await;
+    }
+    moved?;
+
+    crate::effects::settle(page, &mark).await;
+    let snapshot = crate::snapshot::capture_with_diff(page, diff_only).await?;
+    Ok(format!("ok\n{}{}", snapshot.to_text(), crate::effects::collect(page, &mark).await.to_text()))
+}
+
+async fn drag_path(
+    page: &Page,
+    (sx, sy): (f64, f64),
+    (tx, ty): (f64, f64),
+    steps: u32,
+    started: &mut chromiumoxide::listeners::EventStream<EventDragIntercepted>,
+) -> Result<()> {
     page.execute(
         DispatchMouseEventParams::builder()
             .r#type(DispatchMouseEventType::MouseMoved)
@@ -689,11 +754,17 @@ pub async fn drag_and_drop(
                 .x(x)
                 .y(y)
                 .button(MouseButton::Left)
+                .buttons(1)
                 .build()
                 .unwrap(),
         )
         .await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if let Ok(Some(drag)) = tokio::time::timeout(Duration::from_millis(30), started.next()).await {
+        for kind in [DispatchDragEventType::DragEnter, DispatchDragEventType::DragOver, DispatchDragEventType::Drop] {
+            page.execute(DispatchDragEventParams::new(kind, tx, ty, drag.data.clone())).await?;
+        }
     }
 
     page.execute(
@@ -708,9 +779,7 @@ pub async fn drag_and_drop(
     )
     .await?;
 
-    crate::effects::settle(page, &mark).await;
-    let snapshot = crate::snapshot::capture_with_diff(page, diff_only).await?;
-    Ok(format!("ok\n{}{}", snapshot.to_text(), crate::effects::collect(page, &mark).await.to_text()))
+    Ok(())
 }
 
 // ───────────────────────── clavier et défilement ─────────────────────────
@@ -830,7 +899,7 @@ pub async fn scroll(page: &Page, direction: &str, amount: Option<i64>, focus_ref
 /// Rôles cliquables pour la recherche par libellé.
 pub const CLICK_ROLES: &[&str] = &[
     "button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "checkbox", "radio", "switch",
-    "treeitem", "combobox", "textbox", "searchbox", "listbox", "spinbutton", "slider",
+    "treeitem", "combobox", "textbox", "searchbox", "listbox", "spinbutton", "slider", "date", "datetime", "inputtime", "colorwell",
 ];
 
 /// Résout un libellé (`Valider`, `Question > Option`) en élément : (backend id, rôle, coché).

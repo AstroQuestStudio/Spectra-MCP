@@ -10,7 +10,7 @@ import { assert, checkExe, failureCount, serve, sleep, startClient } from './lib
 
 checkExe();
 
-const hits = { secret: 0, other: 0 };
+const hits = { secret: 0, other: 0, cadre: 0 };
 
 const secret = await serve((req, res) => {
   hits.secret++;
@@ -35,6 +35,17 @@ const app = await serve((req, res) => {
     res.end();
     return;
   }
+  if (req.url.startsWith('/hote')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<title>Hôte</title><p>hôte</p><iframe src="${req.url.includes('tiers') ? `http://localhost:${app.port}` : ''}/cadre"></iframe>`);
+    return;
+  }
+  if (req.url.startsWith('/cadre')) {
+    hits.cadre++;
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<iframe src="http://127.0.0.1:${secret.port}/imbrique"></iframe><script>setTimeout(()=>{location.href='http://127.0.0.1:${secret.port}/redirige'},200)</script>`);
+    return;
+  }
   if (req.url.startsWith('/iframe')) {
     res.writeHead(200, { 'Content-Type': 'text/html' });
     res.end(`<title>Cadre</title><iframe src="http://127.0.0.1:${secret.port}/dans-iframe"></iframe><p>page avec cadre</p>`);
@@ -47,7 +58,7 @@ const app = await serve((req, res) => {
 // Seul le serveur « app » est autorisé : le serveur « secret » (même machine, autre port) doit rester refusé.
 const client = startClient({
   project: 'spectra-security',
-  env: { SPECTRA_ALLOW_HOSTS: `127.0.0.1:${app.port}`, SPECTRA_DIALOG_TIMEOUT_S: '8', SPECTRA_NET_POLICY: '', SPECTRA_BASE_URL: '' },
+  env: { SPECTRA_ALLOW_HOSTS: `127.0.0.1:${app.port},localhost:${app.port}`, SPECTRA_DIALOG_TIMEOUT_S: '8', SPECTRA_NET_POLICY: '', SPECTRA_BASE_URL: '' },
 });
 await client.init();
 await client.callTool('browser_launch', { headless: true });
@@ -92,6 +103,14 @@ console.log('\n=== réseau : iframe vers une adresse interne ===');
 await client.callTool('browser_navigate', { url: `${app.url}/iframe` });
 await sleep(600);
 assert(hits.secret === 0, 'iframe vers le serveur interne : aucune requête reçue', hits);
+
+console.log('\n=== réseau : cadre d\'un autre site, isolé dans son propre processus ===');
+for (const other of [false, true]) {
+  await client.callTool('browser_navigate', { url: `${app.url}/hote${other ? '-tiers' : ''}` });
+  await sleep(900);
+  assert(hits.cadre > (other ? 1 : 0), `le cadre ${other ? "d'un autre site" : 'du même site'} est bien chargé`, hits);
+  assert(hits.secret === 0, '… sa redirection et ses propres cadres n\'atteignent pas le serveur interne', hits);
+}
 
 console.log('\n=== dialogues JavaScript ===');
 await client.callTool('browser_navigate', { url: `${app.url}/` });

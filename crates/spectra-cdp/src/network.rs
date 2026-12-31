@@ -41,6 +41,9 @@ pub struct RequestRecord {
     /// Document qui a émis la requête (`loaderId`).
     #[serde(skip)]
     pub loader: String,
+    /// Cadre qui l'a émise.
+    #[serde(skip)]
+    pub frame: String,
 }
 
 /// Requête en échec, format stable (`spectra.proof/1`, `failed_requests`).
@@ -99,6 +102,7 @@ impl NetworkBuffer {
         request_headers: serde_json::Value,
         resource_type: Option<String>,
         loader: String,
+        frame: String,
     ) {
         let domain = extract_domain(&url);
         self.next_seq += 1;
@@ -126,6 +130,7 @@ impl NetworkBuffer {
                 seq,
                 finished: false,
                 loader,
+                frame,
             },
         );
         // une redirection réutilise l'identifiant : le compter deux fois évincerait la requête trop tôt
@@ -193,6 +198,14 @@ impl NetworkBuffer {
     /// annoncée. L'ordre d'arrivée ne suffit pas, l'ancienne page émet encore pendant la navigation.
     pub fn abandon_others(&mut self, loader: &str) {
         for r in self.records.values_mut().filter(|r| r.loader != loader) {
+            r.finished = true;
+        }
+    }
+
+    /// Le cadre a quitté la page (retiré, ou passé dans son propre processus) : la fin de ses requêtes ne sera
+    /// plus jamais annoncée ici.
+    pub fn abandon_frame(&mut self, frame: &str) {
+        for r in self.records.values_mut().filter(|r| r.frame == frame) {
             r.finished = true;
         }
     }
@@ -380,7 +393,17 @@ mod tests {
 
     fn req(b: &mut NetworkBuffer, id: &str, url: &str, kind: &str) {
         let loader = url.split('/').nth(2).unwrap_or_default().to_string();
-        b.record_request(id.into(), url.into(), "GET".into(), false, serde_json::Value::Null, Some(kind.into()), loader);
+        b.record_request(id.into(), url.into(), "GET".into(), false, serde_json::Value::Null, Some(kind.into()), loader, "principal".into());
+    }
+
+    #[test]
+    fn un_cadre_parti_n_est_plus_attendu() {
+        let mut b = NetworkBuffer::with_capacity(50);
+        req(&mut b, "page", "https://a.fr/api", "XHR");
+        b.record_request("cadre".into(), "https://tiers.fr/".into(), "GET".into(), false, serde_json::Value::Null, Some("Document".into()), "l".into(), "cadre".into());
+        assert_eq!(b.awaited_since(0), 2);
+        b.abandon_frame("cadre");
+        assert_eq!(b.awaited_since(0), 1, "seul le cadre parti est oublié");
     }
 
     #[test]

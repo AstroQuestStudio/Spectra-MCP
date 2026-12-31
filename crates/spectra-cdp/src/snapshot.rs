@@ -174,7 +174,9 @@ pub async fn fetch_nodes(page: &Page) -> Result<Vec<RawAxNode>> {
         .execute(RawGetFullAxTree::default())
         .await
         .context("Accessibility.getFullAXTree a échoué")?;
-    Ok(parse_nodes(&raw.result))
+    let mut nodes = parse_nodes(&raw.result);
+    crate::frames::graft(page, &mut nodes).await;
+    Ok(nodes)
 }
 
 /// Oublie refs et dernier rendu de la page (navigation vers un autre document).

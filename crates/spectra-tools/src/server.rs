@@ -1885,6 +1885,8 @@ impl ServerHandler for SpectraTools {
 
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
+            // sans cela, le serveur s'annonce sous le nom et la version de la bibliothèque rmcp
+            server_info: rmcp::model::Implementation { name: "spectra".into(), version: env!("CARGO_PKG_VERSION").into(), ..Default::default() },
             instructions: Some(
                 "Spectra pilote Chrome (CDP). Économie de jetons : (1) browser_find pour cibler un élément, \
                  browser_snapshot pour l'état général, browser_read pour lire un article ; (2) les refs [eN] sont \
